@@ -215,3 +215,20 @@ def test_native_command_contracts_pre_post_staged_and_startup(fixture):
     assert denied.returncode==2 and 'outside standing' in denied.stderr
     git(repo,'add','outside.py')
     assert cli('guard','precommit','--client','codex',*flags).returncode==2
+
+
+def test_strict_diagnostic_reports_valid_and_expired_state(fixture):
+    import os
+    import sys
+    from aak.decision import create_decision
+    from aak.manifest import load_manifest
+    repo,_,_=fixture
+    env={**os.environ,'PYTHONPATH':str(Path(__file__).resolve().parents[1]/'src')}
+    args=[sys.executable,'-m','aak','policy','diagnose','--client','codex']
+    def diagnostic_run():
+        return subprocess.run(args,cwd=repo,env=env,capture_output=True,text=True)
+    p=diagnostic_run();assert p.returncode==2 and 'no active strict decision' in json.loads(p.stdout)['reason']
+    create_decision(repo,load_manifest(repo),'codex',['src/existing file.py'],[])
+    p=diagnostic_run();assert p.returncode==0 and json.loads(p.stdout)['mode']=='strict'
+    create_decision(repo,load_manifest(repo),'codex',['src/existing file.py'],[],ttl_hours=-1)
+    p=diagnostic_run();assert p.returncode==2 and 'expired' in json.loads(p.stdout)['reason']

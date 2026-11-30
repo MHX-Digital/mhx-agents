@@ -361,13 +361,24 @@ def cmd_policy_diagnose(args):
         report = diagnostic(args.client, Path.cwd(), args.policy_file, args.policy_sha256)
     else:
         from .paths import state_root
-        from .hooks import session_start_context
-        from .decision import current_branch
+        from .decision import current_branch, load_decision, validate_decision, DecisionError
+        from .manifest import load_manifest, ManifestError
         root = find_repo_root(Path.cwd())
         report = {"mode": "strict", "client": args.client, "resolvedClone": str(root) if root else None,
-                  "branch": current_branch(root) if root else None, "policySource": None,
-                  "stateSource": str(state_root()), "reason": session_start_context(Path.cwd()),
-                  "nextStep": "Use the existing operator decision workflow for protected writes.", "allowed": False}
+                  "branch": None, "policySource": None,
+                  "stateSource": str(state_root()), "allowed": False,
+                  "reason": "no active strict decision for protected writes",
+                  "nextStep": "Ask the operator to create or repair the strict decision, then reopen once."}
+        try:
+            report['branch'] = current_branch(root) if root else None
+            active = load_decision(load_manifest(root).repo_id) if root else None
+            if active:
+                valid, reason = validate_decision(active, root)
+                report.update(allowed=valid, reason="strict decision: " + reason)
+                if valid:
+                    report['nextStep'] = None
+        except (ValueError, OSError, ManifestError, DecisionError) as exc:
+            report['reason'] = "strict state unavailable: " + str(exc)
     print(json.dumps(report, sort_keys=True))
     return 0 if report['allowed'] else 2
 
