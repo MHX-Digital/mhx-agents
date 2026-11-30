@@ -191,3 +191,27 @@ def test_consumer_template_has_explicit_refs_and_no_index_reconstruction():
     assert 'github.event.pull_request.base.sha' in text
     assert 'github.event.pull_request.head.sha' in text
     assert '--base "$PR_BASE" --head "$PR_HEAD"' in text
+
+
+def test_native_command_contracts_pre_post_staged_and_startup(fixture):
+    import os
+    import sys
+    repo,file,p=fixture;sha=save(file,p)
+    flags=['--policy-file',str(file),'--policy-sha256',sha]
+    env={**os.environ,'PYTHONPATH':str(Path(__file__).resolve().parents[1]/'src')}
+    payload=json.dumps({'cwd':str(repo),**event(repo/'src/new.py')})
+    def cli(*args,stdin=None):
+        return subprocess.run([sys.executable,'-m','aak',*args],input=stdin,capture_output=True,text=True,cwd=repo,env=env)
+    assert cli('guard','pretool','--client','codex',*flags,stdin=payload).returncode==0
+    assert cli('guard','posttool','--client','codex',*flags,stdin=payload).returncode==0
+    (repo/'src/new.py').write_text('VALUE = 1\n');git(repo,'add','src')
+    assert cli('guard','precommit','--client','codex',*flags).returncode==0
+    assert cli('verify','--staged',*flags).returncode==0
+    started=cli('hook','session-start','--client','codex',*flags,stdin=json.dumps({'cwd':str(repo)}))
+    report=json.loads(json.loads(started.stdout)['additionalContext'])
+    assert report['mode']=='development' and report['allowed']
+    (repo/'outside.py').write_text('VALUE = 1\n')
+    denied=cli('guard','posttool','--client','codex',*flags,stdin=payload)
+    assert denied.returncode==2 and 'outside standing' in denied.stderr
+    git(repo,'add','outside.py')
+    assert cli('guard','precommit','--client','codex',*flags).returncode==2
