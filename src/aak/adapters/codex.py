@@ -16,7 +16,7 @@ from . import NormalizedCall
 PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.MULTILINE)
 
 WRITE_TOOLS = {"apply_patch", "Edit", "Write"}
-SHELL_TOOLS = {"Bash"}
+SHELL_TOOLS = {"Bash", "exec_command", "functions.exec_command", "shell_command", "functions.shell_command"}
 
 
 def _extract_patch_path(patch_text: str) -> str | None:
@@ -28,8 +28,8 @@ def normalize(payload: dict) -> NormalizedCall:
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input", {}) or {}
 
-    if tool_name == "apply_patch":
-        patch_text = tool_input.get("command", "")
+    if tool_name in ("apply_patch", "functions.apply_patch"):
+        patch_text = tool_input if isinstance(tool_input, str) else (tool_input.get("command") or tool_input.get("patch") or tool_input.get("input") or "")
         return NormalizedCall(
             kind="write",
             target_path=_extract_patch_path(patch_text),
@@ -50,7 +50,7 @@ def normalize(payload: dict) -> NormalizedCall:
             kind="shell",
             target_path=None,
             content=None,
-            command=tool_input.get("command"),
+            command=tool_input.get("command") or tool_input.get("cmd"),
             raw_tool_name=tool_name,
         )
     return NormalizedCall(kind="other", target_path=None, content=None, command=None, raw_tool_name=tool_name)

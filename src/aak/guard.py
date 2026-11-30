@@ -358,3 +358,55 @@ def evaluate_precommit(cwd: Path) -> GuardResult:
             f"{details}",
         )
     return GuardResult(True, f"{len(staged)} staged file(s) clear")
+
+
+def diff_paths(repo_root: Path, staged: bool = False, base: str | None = None,
+               head: str | None = None) -> list[str]:
+    """NUL-delimited real diff. --no-renames checks both sides of a move.
+
+    Explicit commit refs never consult or mutate the index. Missing refs and
+    Git errors fail closed, rather than interpreting an empty result as pass.
+    """
+    def git(*args):
+        result = subprocess.run(['git', '-C', str(repo_root), *args],
+                                capture_output=True, text=True, timeout=15)
+        if result.returncode:
+            raise ValueError('scope diff unavailable: invalid/missing refs or Git error')
+        return result.stdout
+    if (base is None) != (head is None) or (staged and base is not None):
+        raise ValueError('provide both --base and --head, separately from --staged')
+    if base is not None:
+        refs = []
+        for ref in (base, head):
+            if not ref or ref.startswith('-') or '\x00' in ref or '\n' in ref:
+                raise ValueError('invalid scope ref')
+            refs.append(git('rev-parse', '--verify', '--end-of-options', ref + '^{commit}').strip())
+        output = git('diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', *refs, '--')
+    elif staged:
+        output = git('diff', '--no-ext-diff', '--no-renames', '--cached', '--name-only', '-z', '--')
+    else:
+        output = git('diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', 'HEAD', '--')
+        output += git('ls-files', '--others', '--exclude-standard', '-z')
+    return sorted(set(p for p in output.split('\x00') if p))
+
+
+def evaluate_diff(cwd: Path, base: str, head: str, client='codex',
+                  policy_file=None, policy_sha256=None) -> GuardResult:
+    try:
+        if not base or not head:
+            raise ValueError("both explicit --base and --head are required")
+        changed = diff_paths(cwd, base=base, head=head)
+        if policy_file is not None or policy_sha256 is not None:
+            from .development import load, check_paths
+            policy, root, _ = load(cwd, client, policy_file, policy_sha256)
+            if changed:
+                check_paths(policy, root, changed)
+        else:
+            manifest = load_manifest(cwd)
+            for path in changed:
+                check = _check_write_path(path, manifest, cwd)
+                if not check.allowed:
+                    return check
+        return GuardResult(True, f'{len(changed)} PR changed paths clear (explicit base/head)')
+    except (ValueError, OSError, subprocess.SubprocessError, ManifestError) as exc:
+        return GuardResult(False, 'fail-closed: ' + str(exc))

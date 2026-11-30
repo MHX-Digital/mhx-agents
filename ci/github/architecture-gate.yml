@@ -21,7 +21,7 @@ name: architecture-gate
 # What this checks, mapped to master plan section 10.3:
 # - architecture-schema  -> `aak verify` validates project.yaml + ARCHITECTURE_MAP.json
 # - architecture-drift   -> `aak verify --language <input>` reruns the scanner and diffs
-# - scope-verification   -> `aak verify --staged` against the PR diff (see intent-to-add step)
+# - scope-verification   -> `aak verify --staged` for local use; --base/--head checks the actual committed PR diff
 # - secret-scan          -> gitleaks (swap for another scanner if the org already has one)
 # - architecture-duplication -> explicit no-op (see step below): the kit has
 #   replay fixtures, but this template does not evaluate a consumer's corpus.
@@ -53,21 +53,25 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Mark PR-changed files as staged (scope-verification needs a real git-staged diff)
+      - name: Verify committed PR diff (schema + drift + scope)
         if: github.event_name == 'pull_request'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          AAK_BIN: ${{ inputs.aak-bin }}
+          LANGUAGE: ${{ inputs.language }}
         run: |
-          git fetch origin "${{ github.base_ref }}" --depth=1
-          CHANGED=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
-          if [ -n "$CHANGED" ]; then
-            echo "$CHANGED" | xargs -r git add --intent-to-add --
-          fi
+          "$AAK_BIN" verify --language "$LANGUAGE" --base "$PR_BASE" --head "$PR_HEAD"
 
-      - name: aak verify (schema + drift + scope)
+      - name: Verify non-PR schema and drift (no PR scope claim)
+        if: github.event_name != 'pull_request'
+        env:
+          AAK_BIN: ${{ inputs.aak-bin }}
+          LANGUAGE: ${{ inputs.language }}
         run: |
-          "${{ inputs.aak-bin }}" verify \
-            --language "${{ inputs.language }}" \
-            ${{ github.event_name == 'pull_request' && '--staged' || '' }}
+          "$AAK_BIN" verify --language "$LANGUAGE"
 
       - name: architecture-duplication (not implemented)
         run: |
@@ -79,6 +83,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
