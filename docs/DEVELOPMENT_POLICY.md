@@ -85,6 +85,16 @@ unrestricted credential. Before rollout, independently enforce:
 - Remote branch protections and required review for protected branches. Local
   commits are not promotion. Release operators use a separate profile/credential.
 
+Codex's default `workspace-write` also protects `.git`, so a policy alone does
+not grant local commit access. On a client supporting named permission profiles,
+the operator can extend `:workspace` and explicitly grant the bound worktree's
+Git metadata, keeping Git config/hooks read-only. Verify this on the installed
+client; do not switch to full access or disable hook trust to make commits work.
+See the [official permission-profile reference](https://learn.chatgpt.com/docs/permissions).
+For linked worktrees, identify the exact shared Git metadata required and avoid
+implicitly granting another worktree. A profile that cannot express that scope
+is not ready for standing commit access.
+
 Known direct push/merge/destructive commands receive an early hook denial as
 **defense in depth**, not security proof. Test indirect attempts at the actual
 sandbox/remote boundary using disposable targets. Never claim production release
