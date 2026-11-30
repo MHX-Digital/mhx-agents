@@ -82,6 +82,8 @@ unrestricted credential. Before rollout, independently enforce:
   denies policy/runtime/credentials/other worktrees and production targets.
 - Scoped credentials without production deployment, migration or main-promotion
   powers. A development checkout must not inherit a privileged shell environment.
+  Hide production Unix sockets as well as files: a read-only mount does not
+  revoke socket/API authority. Remove production credentials from the tool environment.
 - Remote branch protections and required review for protected branches. Local
   commits are not promotion. Release operators use a separate profile/credential.
 
