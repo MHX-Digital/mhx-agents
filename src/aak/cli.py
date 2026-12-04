@@ -20,14 +20,39 @@ def cmd_guard_pretool(args) -> int:
         print(f"fail-closed: invalid JSON on stdin: {e}", file=sys.stderr)
         return 2
 
-    cwd = Path(payload.get("cwd", ".")).resolve() if payload.get("cwd") else Path.cwd()
+    if not isinstance(payload, dict) or (
+        "cwd" in payload and not isinstance(payload["cwd"], str)
+    ):
+        print("fail-closed: hook payload must be an object with a string cwd", file=sys.stderr)
+        return 2
+    approve_edits = args.claude_approve_edits
+    if approve_edits and (
+        args.client != "claude" or not args.policy_file or not args.policy_sha256
+        or payload.get("hook_event_name") != "PreToolUse"
+    ):
+        print("fail-closed: Claude edit approval requires a pinned development policy and PreToolUse", file=sys.stderr)
+        return 2
 
     try:
+        cwd = Path(payload.get("cwd", ".")).resolve() if payload.get("cwd") else Path.cwd()
         if args.policy_file is not None or args.policy_sha256 is not None:
             from .development import evaluate
+            native_write = approve_edits and payload.get("tool_name") in {"Edit", "Write"}
+            if native_write:
+                target = payload.get("tool_input")
+                if (not isinstance(target, dict) or not isinstance(target.get("file_path"), str)
+                        or not Path(target["file_path"]).is_absolute()
+                        or "notebook_path" in target):
+                    print("fail-closed: native Edit/Write requires one absolute file_path", file=sys.stderr)
+                    return 2
             allowed, reason = evaluate(args.client, payload, cwd, args.policy_file, args.policy_sha256)
             if not allowed:
                 print(reason + "; stop and ask the operator to repair the external binding or review the denied operation.", file=sys.stderr)
+            elif native_write:
+                print(json.dumps({"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse", "permissionDecision": "allow",
+                    "permissionDecisionReason": reason,
+                }}))
             return 0 if allowed else 2
         from . import guard as guard_mod
         result = guard_mod.evaluate(args.client, payload, cwd)
@@ -430,6 +455,8 @@ def build_parser() -> argparse.ArgumentParser:
     guard_sub = guard.add_subparsers(dest="guard_command", required=True)
     pretool = guard_sub.add_parser("pretool", help="evaluate a PreToolUse hook payload from stdin")
     pretool.add_argument("--client", required=True, choices=["claude", "codex"])
+    pretool.add_argument("--claude-approve-edits", action="store_true",
+                         help="explicitly approve policy-checked native Claude Edit/Write calls")
     _policy_flags(pretool)
     pretool.set_defaults(func=cmd_guard_pretool)
     posttool = guard_sub.add_parser("posttool", help="evaluate a PostToolUse hook payload from stdin (scope-drift check)")
