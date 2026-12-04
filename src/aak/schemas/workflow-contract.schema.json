@@ -1,0 +1,1054 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "workflow-contract.schema.json",
+  "title": "Agent Architecture Kit workflow evidence contract",
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_.-]{0,99}/[a-z0-9][a-z0-9_.-]{0,99}(?![\\s\\S])"
+    },
+    "sha": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})(?![\\s\\S])"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^[^/\\\\:\\u0000-\\u001f\\u007f]+(?:/[^/\\\\:\\u0000-\\u001f\\u007f]+)*(?![\\s\\S])"
+    },
+    "check_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "allOf": [
+        { "pattern": "\\S" },
+        { "pattern": "^[^\\u0000-\\u001f\\u007f]+(?![\\s\\S])" }
+      ]
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "steps",
+        "elapsed_seconds",
+        "tool_calls",
+        "child_runs",
+        "retries",
+        "cost_units"
+      ],
+      "properties": {
+        "steps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000
+        },
+        "elapsed_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000
+        },
+        "tool_calls": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000
+        },
+        "child_runs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000
+        },
+        "retries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000
+        },
+        "cost_units": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000
+        }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repo",
+        "base_ref",
+        "target_ref",
+        "paths",
+        "effects"
+      ],
+      "properties": {
+        "repo": {
+          "$ref": "#/$defs/repo"
+        },
+        "base_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "\\S"
+        },
+        "target_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "\\S"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/path"
+          },
+          "minItems": 1,
+          "maxItems": 128,
+          "uniqueItems": true
+        },
+        "effects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 0,
+          "maxItems": 128,
+          "uniqueItems": true
+        }
+      }
+    },
+    "criterion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "repo",
+        "description",
+        "required"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "repo": {
+          "$ref": "#/$defs/repo"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "pattern": "\\S"
+        },
+        "required": {
+          "type": "boolean"
+        }
+      }
+    },
+    "required_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "repo"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/check_name"
+        },
+        "repo": {
+          "$ref": "#/$defs/repo"
+        }
+      }
+    },
+    "intake": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "task_id",
+        "requester_ref",
+        "delegation_ref",
+        "request_sha256",
+        "outcome",
+        "scope",
+        "criteria",
+        "required_checks",
+        "budget",
+        "executor",
+        "review_required",
+        "required_roles"
+      ],
+      "properties": {
+        "kind": {
+          "const": "intake"
+        },
+        "task_id": {
+          "$ref": "#/$defs/id"
+        },
+        "requester_ref": {
+          "$ref": "#/$defs/id"
+        },
+        "delegation_ref": {
+          "$ref": "#/$defs/id"
+        },
+        "request_sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "outcome": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "pattern": "\\S"
+        },
+        "scope": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scope"
+          },
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true
+        },
+        "criteria": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/criterion"
+          },
+          "minItems": 1,
+          "maxItems": 128,
+          "uniqueItems": true
+        },
+        "required_checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/required_check"
+          },
+          "minItems": 1,
+          "maxItems": 128,
+          "uniqueItems": true
+        },
+        "budget": {
+          "$ref": "#/$defs/budget"
+        },
+        "executor": {
+          "$ref": "#/$defs/id"
+        },
+        "review_required": {
+          "type": "boolean"
+        },
+        "required_roles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 0,
+          "maxItems": 16,
+          "uniqueItems": true
+        }
+      }
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "owner",
+        "repo",
+        "paths",
+        "effect",
+        "depends_on",
+        "work",
+        "validation",
+        "recovery"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "owner": {
+          "$ref": "#/$defs/id"
+        },
+        "repo": {
+          "$ref": "#/$defs/repo"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/path"
+          },
+          "minItems": 1,
+          "maxItems": 128,
+          "uniqueItems": true
+        },
+        "effect": {
+          "$ref": "#/$defs/id"
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 0,
+          "maxItems": 128,
+          "uniqueItems": true
+        },
+        "work": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "pattern": "\\S"
+        },
+        "validation": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "pattern": "\\S"
+          },
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true
+        },
+        "recovery": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "pattern": "\\S"
+        }
+      }
+    },
+    "plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "task_id",
+        "id",
+        "author",
+        "steps",
+        "alternatives",
+        "review_rationale"
+      ],
+      "properties": {
+        "kind": {
+          "const": "plan"
+        },
+        "task_id": {
+          "$ref": "#/$defs/id"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "author": {
+          "$ref": "#/$defs/id"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/step"
+          },
+          "minItems": 1,
+          "maxItems": 128,
+          "uniqueItems": true
+        },
+        "alternatives": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "pattern": "\\S"
+          },
+          "minItems": 0,
+          "maxItems": 16,
+          "uniqueItems": true
+        },
+        "review_rationale": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "pattern": "\\S"
+        }
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repo",
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "repo": {
+          "$ref": "#/$defs/repo"
+        },
+        "path": {
+          "$ref": "#/$defs/path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/digest"
+        }
+      }
+    },
+    "objection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "description",
+        "evidence",
+        "disposition"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "pattern": "\\S"
+        },
+        "evidence": {
+          "$ref": "#/$defs/artifact"
+        },
+        "disposition": {
+          "enum": [
+            "open",
+            "resolved"
+          ]
+        },
+        "resolution": {
+          "$ref": "#/$defs/artifact"
+        }
+      }
+    },
+    "challenge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "task_id",
+        "id",
+        "plan_id",
+        "plan_sha256",
+        "candidate_heads",
+        "reviewer",
+        "round",
+        "objections",
+        "verdict"
+      ],
+      "properties": {
+        "kind": {
+          "const": "challenge"
+        },
+        "task_id": {
+          "$ref": "#/$defs/id"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "plan_id": {
+          "$ref": "#/$defs/id"
+        },
+        "plan_sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "candidate_heads": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/repo"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/sha"
+          },
+          "minProperties": 1,
+          "maxProperties": 16
+        },
+        "reviewer": {
+          "$ref": "#/$defs/id"
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2
+        },
+        "objections": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/objection"
+          },
+          "minItems": 0,
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "verdict": {
+          "enum": [
+            "accepted",
+            "changes_required"
+          ]
+        }
+      }
+    },
+    "runtime_event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "task_id",
+        "thread_id",
+        "agent_role",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "task_id": {
+          "$ref": "#/$defs/id"
+        },
+        "thread_id": {
+          "$ref": "#/$defs/id"
+        },
+        "agent_role": {
+          "$ref": "#/$defs/id"
+        },
+        "status": {
+          "enum": [
+            "started",
+            "completed",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "handoff_id": {
+          "$ref": "#/$defs/id"
+        },
+        "artifact": {
+          "$ref": "#/$defs/artifact"
+        }
+      }
+    },
+    "handoff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "task_id",
+        "id",
+        "plan_id",
+        "role",
+        "thread_id",
+        "runtime_event_id",
+        "subject_sha",
+        "artifact",
+        "budget_used",
+        "summary"
+      ],
+      "properties": {
+        "kind": {
+          "const": "handoff"
+        },
+        "task_id": {
+          "$ref": "#/$defs/id"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "plan_id": {
+          "$ref": "#/$defs/id"
+        },
+        "role": {
+          "$ref": "#/$defs/id"
+        },
+        "thread_id": {
+          "$ref": "#/$defs/id"
+        },
+        "runtime_event_id": {
+          "$ref": "#/$defs/id"
+        },
+        "subject_sha": {
+          "$ref": "#/$defs/sha"
+        },
+        "artifact": {
+          "$ref": "#/$defs/artifact"
+        },
+        "budget_used": {
+          "$ref": "#/$defs/budget"
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "pattern": "\\S"
+        }
+      }
+    },
+    "checkpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "state",
+        "budget_used",
+        "reason"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "state": {
+          "enum": [
+            "received",
+            "scoped",
+            "planned",
+            "challenged",
+            "policy_checked",
+            "running",
+            "verifying",
+            "integrating",
+            "completed",
+            "blocked",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "budget_used": {
+          "$ref": "#/$defs/budget"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "pattern": "\\S"
+        }
+      }
+    },
+    "effect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "key",
+        "repo",
+        "path",
+        "action",
+        "parameters_sha256",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "key": {
+          "$ref": "#/$defs/id"
+        },
+        "repo": {
+          "$ref": "#/$defs/repo"
+        },
+        "path": {
+          "$ref": "#/$defs/path"
+        },
+        "action": {
+          "$ref": "#/$defs/id"
+        },
+        "parameters_sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "status": {
+          "enum": [
+            "intent",
+            "attempt",
+            "confirmed",
+            "uncertain"
+          ]
+        },
+        "receipt_ref": {
+          "$ref": "#/$defs/id"
+        }
+      }
+    },
+    "resource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "repo",
+        "ownership",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "repo": {
+          "$ref": "#/$defs/repo"
+        },
+        "ownership": {
+          "enum": [
+            "owned",
+            "preexisting"
+          ]
+        },
+        "status": {
+          "enum": [
+            "active",
+            "ambiguous",
+            "closed",
+            "preserved"
+          ]
+        },
+        "receipt_ref": {
+          "$ref": "#/$defs/id"
+        }
+      }
+    },
+    "progress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "task_id",
+        "plan_id",
+        "checkpoints",
+        "effects",
+        "resources"
+      ],
+      "properties": {
+        "kind": {
+          "const": "progress"
+        },
+        "task_id": {
+          "$ref": "#/$defs/id"
+        },
+        "plan_id": {
+          "anyOf": [
+            { "$ref": "#/$defs/id" },
+            { "type": "null" }
+          ]
+        },
+        "checkpoints": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/checkpoint"
+          },
+          "minItems": 1,
+          "maxItems": 256,
+          "uniqueItems": true
+        },
+        "effects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/effect"
+          },
+          "minItems": 0,
+          "maxItems": 512,
+          "uniqueItems": true
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/resource"
+          },
+          "minItems": 0,
+          "maxItems": 256,
+          "uniqueItems": true
+        }
+      }
+    },
+    "check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "repo",
+        "name",
+        "subject_sha",
+        "kind",
+        "conclusion",
+        "artifact"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "repo": {
+          "$ref": "#/$defs/repo"
+        },
+        "name": {
+          "$ref": "#/$defs/check_name"
+        },
+        "subject_sha": {
+          "$ref": "#/$defs/sha"
+        },
+        "kind": {
+          "enum": [
+            "qa",
+            "criterion"
+          ]
+        },
+        "conclusion": {
+          "enum": [
+            "pass",
+            "fail",
+            "skip"
+          ]
+        },
+        "artifact": {
+          "$ref": "#/$defs/artifact"
+        }
+      }
+    },
+    "integration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "repo",
+        "base_ref",
+        "base_sha",
+        "head_sha",
+        "merge_sha",
+        "pr_ref",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "repo": {
+          "$ref": "#/$defs/repo"
+        },
+        "base_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "\\S"
+        },
+        "base_sha": {
+          "$ref": "#/$defs/sha"
+        },
+        "head_sha": {
+          "$ref": "#/$defs/sha"
+        },
+        "merge_sha": {
+          "$ref": "#/$defs/sha"
+        },
+        "pr_ref": {
+          "$ref": "#/$defs/id"
+        },
+        "status": {
+          "enum": [
+            "open",
+            "merged",
+            "closed"
+          ]
+        }
+      }
+    },
+    "committed_change": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "old_path", "new_path"],
+      "properties": {
+        "kind": { "enum": ["add", "delete", "modify", "rename", "copy"] },
+        "old_path": { "anyOf": [{ "$ref": "#/$defs/path" }, { "type": "null" }] },
+        "new_path": { "anyOf": [{ "$ref": "#/$defs/path" }, { "type": "null" }] }
+      }
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base_ref", "base_sha", "head_sha"],
+      "properties": {
+        "base_ref": { "type": "string", "minLength": 1, "maxLength": 255, "pattern": "\\S" },
+        "base_sha": { "$ref": "#/$defs/sha" },
+        "head_sha": { "$ref": "#/$defs/sha" }
+      }
+    },
+    "committed_scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "repo", "intake_sha256", "candidate", "changes"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "repo": { "$ref": "#/$defs/repo" },
+        "intake_sha256": { "$ref": "#/$defs/digest" },
+        "candidate": { "$ref": "#/$defs/candidate" },
+        "changes": {
+          "type": "array",
+          "maxItems": 4096,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/committed_change" }
+        }
+      }
+    },
+    "delivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repo",
+        "head_sha",
+        "code_changed",
+        "integration_ids"
+      ],
+      "properties": {
+        "repo": {
+          "$ref": "#/$defs/repo"
+        },
+        "head_sha": {
+          "$ref": "#/$defs/sha"
+        },
+        "code_changed": {
+          "type": "boolean"
+        },
+        "integration_ids": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/id" },
+          "maxItems": 2,
+          "uniqueItems": true
+        },
+        "pending": { "$ref": "#/$defs/candidate" }
+      }
+    },
+    "completion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "task_id",
+        "plan_id",
+        "mode",
+        "deliveries",
+        "checks",
+        "integrations",
+        "committed_scopes"
+      ],
+      "properties": {
+        "kind": {
+          "const": "completion"
+        },
+        "task_id": {
+          "$ref": "#/$defs/id"
+        },
+        "plan_id": {
+          "$ref": "#/$defs/id"
+        },
+        "mode": {
+          "enum": [
+            "ready_to_integrate",
+            "completed"
+          ]
+        },
+        "deliveries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/delivery"
+          },
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/check"
+          },
+          "minItems": 1,
+          "maxItems": 512,
+          "uniqueItems": true
+        },
+        "integrations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/integration"
+          },
+          "minItems": 0,
+          "maxItems": 64,
+          "uniqueItems": true
+        },
+        "committed_scopes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/committed_scope" },
+          "maxItems": 32,
+          "uniqueItems": true
+        }
+      }
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "intake",
+    "plan",
+    "challenges",
+    "handoffs",
+    "runtime_events",
+    "progress",
+    "completion"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "intake": {
+      "$ref": "#/$defs/intake"
+    },
+    "plan": {
+      "anyOf": [
+        { "$ref": "#/$defs/plan" },
+        { "type": "null" }
+      ]
+    },
+    "challenges": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/challenge"
+      },
+      "minItems": 0,
+      "maxItems": 2,
+      "uniqueItems": true
+    },
+    "handoffs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/handoff"
+      },
+      "minItems": 0,
+      "maxItems": 64,
+      "uniqueItems": true
+    },
+    "runtime_events": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/runtime_event"
+      },
+      "minItems": 0,
+      "maxItems": 128,
+      "uniqueItems": true
+    },
+    "progress": {
+      "$ref": "#/$defs/progress"
+    },
+    "completion": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/completion"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}

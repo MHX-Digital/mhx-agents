@@ -49,7 +49,7 @@ def check(wheelhouse):
         run([sys.executable, "-m", "build", "--sdist", "--wheel", "--no-isolation", "--outdir", dist], source, env)
         artifacts = [next(dist.glob("*.whl")), next(dist.glob("*.tar.gz"))]
         schemas = {p.name for p in (root / "schemas").glob("*.json")}
-        assert len(schemas) == 7
+        assert len(schemas) == 8  # retain all seven original schemas
         for index, artifact in enumerate(artifacts):
             if artifact.suffix == ".whl":
                 with zipfile.ZipFile(artifact) as z:
@@ -84,14 +84,14 @@ def check(wheelhouse):
                      'assert all(load_schema(n)["type"]=="object" for n in SCHEMA_NAMES); '
                      'print(json.dumps({"schemas":len(SCHEMA_NAMES),"package_root":KIT_ROOT.name}))')
             identity = json.loads(run([python, "-I", "-c", probe], work, env))
-            assert identity == {"schemas": 7, "package_root": "aak"}
+            assert identity == {"schemas": 8, "package_root": "aak"}
             bad = demo / ".agent-architecture/project.yaml"
             bad.write_text(bad.read_text() + "unknownFixtureField: true\n")
             rejected = subprocess.run([str(python), "-I", "-m", "aak", "verify", "--repo-root", str(demo)],
                                       cwd=work, env=env, capture_output=True, text=True, timeout=15)
             assert rejected.returncode != 0 and "manifest invalid" in rejected.stdout
             result["artifacts"].append({"name": artifact.name, "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
-                                        "schemas": 7, "version": version, "scan_and_verify": "pass",
+                                        "schemas": 8, "version": version, "scan_and_verify": "pass",
                                         "invalid_manifest": "denied", "isolated_import": True,
                                         "clean_venv": True, "cwd_outside_checkout": True})
     result["temporary_resources_removed"] = True

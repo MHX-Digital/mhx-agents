@@ -199,7 +199,7 @@ def cmd_orchestrate(args) -> int:
         return 2
 
     decision = result["decision"]
-    print(f"\ntask decision created: executor={decision['executor']} "
+    print(f"\nindependent task decision reused: executor={decision['executor']} "
           f"expiresAt={decision['expiresAt']}")
     print(f"allowedExistingPaths: {decision['allowedExistingPaths']}")
     print(f"allowedNewPaths: {decision['allowedNewPaths']}")
@@ -430,7 +430,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     orchestrate = sub.add_parser(
         "orchestrate",
-        help="Codex plans (read-only) -> protected task decision -> Claude Code executes (headless)",
+        help="Codex plans read-only; Claude executes only within an existing independent decision",
     )
     orchestrate.add_argument("--repo", default=None, help="repo path (default: cwd)")
     orchestrate.add_argument("--request", required=True, help="what to build/change, in plain language")
