@@ -13,6 +13,25 @@ command remain **`aak`**.
 
 Read the [security policy](SECURITY.md) and [privacy notice](PRIVACY.md).
 
+## Releases and wheel installation
+
+Download versioned wheels, source archives and `SHA256SUMS` from
+[GitHub Releases](https://github.com/MHX-Digital/mhx-agents/releases).
+The current [1.1.0rc1 preview](https://github.com/MHX-Digital/mhx-agents/releases/tag/v1.1.0rc1)
+is a prerelease; its artifacts represent that tag, not later source changes.
+Download the wheel, source archive and checksums from the same release into an
+empty directory, then verify and install outside a source checkout:
+
+```bash
+sha256sum --check --strict SHA256SUMS
+python3 -m venv .venv
+.venv/bin/python -m pip install ./agent_architecture_kit-1.1.0rc1-py3-none-any.whl
+.venv/bin/aak --version
+```
+
+Dependency installation contacts PyPI. Release checksums establish artifact
+integrity; operational adoption still needs the client and repository checks.
+
 ## How the agent workflow fits together
 
 Agents come from your coding client. This repository supplies the controls and
