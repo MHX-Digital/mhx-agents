@@ -709,7 +709,9 @@
         },
         "receipt_ref": {
           "$ref": "#/$defs/id"
-        }
+        },
+        "kind": { "enum": ["qa", "branch", "worktree", "pr"] },
+        "lease_ref": { "$ref": "#/$defs/id" }
       }
     },
     "progress": {

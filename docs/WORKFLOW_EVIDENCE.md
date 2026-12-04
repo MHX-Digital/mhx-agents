@@ -32,6 +32,13 @@ Independent reviews bind the current plan digest, candidates and implementation
 ownership. Two review rounds are allowed for the task, including both integration
 stages. A third required review blocks rather than resetting the counter.
 Confirmed effects and closed owned resources need corroborating observations.
+Before integration, task-owned QA resources must be closed. An independently observed Git
+resource with explicit `kind` (`branch`, `worktree`, `pr`), an active status,
+`lease_ref` and `receipt_ref` may remain open for that pending stage. The host
+must independently validate the current lease fence before the action. These
+references grant no permission. Resources without a kind retain QA semantics.
+Final completion still requires closure of every task-owned resource, including
+Git resources; do not omit or reclassify resources to obtain a passing verdict.
 An artifact hash proves its bytes, not who produced them; a specialist counts
 as observed only with matched native runtime identity, artifact and handoff.
 

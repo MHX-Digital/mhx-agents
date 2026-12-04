@@ -621,7 +621,13 @@ def verify_workflow(
         _reject("Completion cannot retain an uncertain effect")
     if any(item["status"] == "intent" for item in effects.values()):
         _reject("Completion cannot retain an unexecuted effect intent")
-    if any(item["status"] != "closed" for item in resources_owned):
+    retained_git = (
+        completion["mode"] == "ready_to_integrate"
+    )
+    if any(item["status"] != "closed" and not (
+        retained_git and item.get("kind") in {"branch", "worktree", "pr"}
+        and item["status"] == "active" and item.get("lease_ref") and item.get("receipt_ref")
+    ) for item in resources_owned):
         _reject("Completion requires closure for every task-owned disposable resource")
     results, review_heads, pending = _verify_completion(
         completion, scopes, intake, criteria, required_checks, trusted, repo_roots
