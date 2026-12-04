@@ -113,6 +113,29 @@ def test_inspection_scope_cannot_integrate_code_changes(workflow):
         workflow.verify()
 
 
+def test_ready_retains_only_independently_leased_git_resources(workflow):
+    workflow.progress["resources"] = [{
+        "id": "task-branch", "repo": examples.REPO, "ownership": "owned",
+        "kind": "branch", "status": "active", "lease_ref": "lease-fence-1",
+        "receipt_ref": "current-lease-observation",
+    }]
+    assert workflow.verify(workflow.evidence(observe_dispositions=True)).mode == "ready_to_integrate"
+    workflow.progress["resources"][0].pop("lease_ref")
+    with pytest.raises(examples.ContractError, match="closure|lease"):
+        workflow.verify(workflow.evidence(observe_dispositions=True))
+
+
+def test_completion_never_retains_a_leased_git_resource(workflow):
+    workflow.complete()
+    workflow.progress["resources"] = [{
+        "id": "task-branch", "repo": examples.REPO, "ownership": "owned",
+        "kind": "branch", "status": "active", "lease_ref": "lease-fence-1",
+        "receipt_ref": "current-lease-observation",
+    }]
+    with pytest.raises(examples.ContractError, match="closure"):
+        workflow.verify(workflow.evidence(observe_dispositions=True))
+
+
 @pytest.mark.parametrize("kind", ["effect", "resource"])
 def test_receipt_identifier_without_corroborating_observation_is_insufficient(workflow, kind):
     if kind == "effect":
