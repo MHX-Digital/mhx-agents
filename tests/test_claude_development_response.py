@@ -28,6 +28,7 @@ def invoke(tmp_path, monkeypatch, capsys):
     def run(*, enabled=True, event='PreToolUse', tool='Edit', path=None, extra=None, client='claude', bind=True):
         payload = {'cwd': str(repo), 'hook_event_name': event, 'tool_name': tool,
                    'tool_input': {'file_path': str(path or repo / 'src/allowed.py'), 'new_string': 'x'}}
+        if tool == 'Bash': payload['tool_input'] = {'command': 'git status'}
         if extra: payload['tool_input'].update(extra)
         from io import StringIO
         monkeypatch.setattr(sys, 'stdin', StringIO(json.dumps(payload)))
