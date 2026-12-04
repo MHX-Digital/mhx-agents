@@ -12,6 +12,7 @@
     "schemaVersion": { "type": "string" },
     "kitVersion": { "type": "string" },
     "repoId": { "type": "string" },
+    "worktree": { "type": "string", "description": "Canonical checkout binding; required for orchestration reuse." },
     "tier": { "type": "integer" },
     "issue": { "type": ["integer", "null"] },
     "branch": { "type": "string" },

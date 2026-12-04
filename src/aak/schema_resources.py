@@ -7,6 +7,7 @@ SCHEMA_NAMES = frozenset({
     "project.schema.json", "agent-evidence.schema.json", "task-decision.schema.json",
     "architecture-map.schema.json", "override.schema.json", "orchestrate-plan.schema.json",
     "codex-review.schema.json",
+    "workflow-contract.schema.json",
 })
 
 

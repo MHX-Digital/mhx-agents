@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "orchestrate-plan.schema.json",
   "title": "aak orchestrate plan",
-  "description": "Structured plan produced by Codex in read-only planning mode, consumed by aak orchestrate to create a protected task decision. Reduced verdict set (no Gemini in this kit's scope): NOVO/ESTENDER proceed, DUPLICADO/AMBIGUO always stop (fail-closed).",
+  "description": "Read-only planning evidence. It does not create, renew or expand authority. Execution requires a separate valid decision bound to the checkout; NOVO/ESTENDER are proposals, DUPLICADO/AMBIGUO stop.",
   "type": "object",
   "properties": {
     "verdict": {
