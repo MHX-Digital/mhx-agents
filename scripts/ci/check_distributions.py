@@ -97,9 +97,17 @@ def check(wheelhouse):
             rejected = subprocess.run([str(python), "-I", "-m", "aak", "verify", "--repo-root", str(demo)],
                                       cwd=work, env=env, capture_output=True, text=True, timeout=15)
             assert rejected.returncode != 0 and "manifest invalid" in rejected.stdout
+            mcp_output = work / f"installed-mcp-{index}.json"
+            run([python, "-I", root / "scripts/ci/smoke_readonly_mcp.py", "--output", mcp_output], work, env)
+            mcp_receipt = json.loads(mcp_output.read_text())
+            assert mcp_receipt["source_commit"] == sha
+            assert len(mcp_receipt["successful_tools"]) == 7 and len(mcp_receipt["denied_cases"]) == 8
+            assert mcp_receipt["provider_calls"] == mcp_receipt["public_ports"] == 0
+            assert mcp_receipt["temporary_resources_removed"] is True
             result["artifacts"].append({"name": artifact.name, "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
                                         "schemas": 8, "version": version, "scan_and_verify": "pass",
                                         "invalid_manifest": "denied", "isolated_import": True,
+                                        "installed_mcp_stdio": {"tools": 7, "denials": 8, "passed": True},
                                         "clean_venv": True, "cwd_outside_checkout": True})
     result["temporary_resources_removed"] = True
     return result
