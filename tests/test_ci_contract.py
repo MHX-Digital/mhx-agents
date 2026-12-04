@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import yaml
+
 
 WORKFLOW = Path(".github/workflows/mcp-release-gates.yml")
 
@@ -8,7 +10,8 @@ def test_release_workflow_has_minimal_permissions_and_pinned_actions():
     content = WORKFLOW.read_text(encoding="utf-8")
     assert "permissions:\n  contents: read" in content
     assert "cancel-in-progress: true" in content
-    assert content.count("timeout-minutes:") == 2
+    workflow = yaml.load(content, Loader=yaml.BaseLoader)
+    assert all(int(job["timeout-minutes"]) > 0 for job in workflow["jobs"].values())
     for line in content.splitlines():
         if "uses: actions/" in line:
             ref = line.rsplit("@", 1)[-1]
@@ -37,14 +40,19 @@ def test_release_workflow_runs_every_critical_suite_and_security_gate():
 
 def test_release_workflow_does_not_persist_credentials_or_enable_cache():
     content = WORKFLOW.read_text(encoding="utf-8")
-    assert content.count("persist-credentials: false") == 2
-    assert content.count('cache: ""') == 2
+    workflow = yaml.load(content, Loader=yaml.BaseLoader)
+    for job in workflow["jobs"].values():
+        for step in job["steps"]:
+            action = step.get("uses", "").split("@", 1)[0]
+            if action == "actions/checkout":
+                assert step["with"]["persist-credentials"] == "false"
+            if action == "actions/setup-python":
+                assert step["with"]["cache"] == ""
     assert "pull_request_target" not in content
     assert "${{ secrets." not in content
 
 
 def test_permanent_test_and_main_branches_run_the_same_gates():
-    import yaml
     workflow = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
     assert set(workflow["on"]["push"]["branches"]) == {"main", "test"}
     assert "pull_request" in workflow["on"]
