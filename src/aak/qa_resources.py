@@ -17,7 +17,9 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 
@@ -304,19 +306,28 @@ def _remove_scratch(run_dir: Path, lease: dict, scratch_fd: int | None) -> None:
         os.close(fd)
 
 
-def _docker_env() -> dict[str, str]:
+def _docker_env(cli_config: Path | None = None) -> dict[str, str]:
     # Bind a local daemon explicitly and ignore context overrides.
-    return {"PATH": os.defpath, "LANG": "C", "LC_ALL": "C"}
+    env = {"PATH": os.defpath, "LANG": "C", "LC_ALL": "C"}
+    if cli_config is not None:
+        env["DOCKER_CONFIG"] = str(cli_config)
+    return env
 
 
-def _docker_argv(*args: str) -> list[str]:
-    return ["docker", "--host", "unix:///var/run/docker.sock", *args]
+def _docker_argv(*args: str, cli_config: Path) -> list[str]:
+    return ["docker", "--config", str(cli_config), "--host", "unix:///var/run/docker.sock", *args]
 
 
-def _docker(*args: str) -> str:
+def _docker(*args: str, cli_config: Path | None = None) -> str:
     try:
-        result = subprocess.run(_docker_argv(*args), text=True, capture_output=True,
-                                timeout=8, env=_docker_env(), check=False)
+        # Keep Docker/Compose plugin discovery away from user configuration,
+        # including when Docker resolves the home directory without $HOME.
+        config_dir = (tempfile.TemporaryDirectory(prefix="aak-docker-") if cli_config is None
+                      else contextlib.nullcontext(cli_config))
+        with config_dir as directory:
+            config = Path(directory).absolute()
+            result = subprocess.run(_docker_argv(*args, cli_config=config), text=True, capture_output=True,
+                                    timeout=8, cwd=config, env=_docker_env(config), check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ResourceError("local Docker command could not be confirmed") from exc
     if result.returncode:
@@ -375,7 +386,7 @@ def _owned_container(lease: dict) -> tuple[str, bool] | None:
     return identity, bool(info["State"]["Running"])
 
 
-def _create_container(run_dir: Path, lease: dict, command: list[str]) -> list[str]:
+def _create_container(run_dir: Path, lease: dict, command: list[str], *, cli_config: Path) -> list[str]:
     if _daemon() != lease["daemon"] or _container_candidates(lease["run_id"]):
         raise ResourceError("container name or daemon conflicts with lease")
     image = json.loads(_docker("image", "inspect", lease["image"]))[0]
@@ -397,12 +408,211 @@ def _create_container(run_dir: Path, lease: dict, command: list[str]) -> list[st
         raise ResourceError("container create receipt failed ownership verification")
     lease.update(container_id=identity, docker_stage="created")
     _persist(run_dir, "lease.json", lease)
-    return _docker_argv("container", "start", "--attach", identity)
+    return _docker_argv("container", "start", "--attach", identity, cli_config=cli_config)
+
+
+_COMPOSE_KINDS = ("network", "volume", "container")
+_PROJECT_LABEL = "com.docker.compose.project"
+
+
+def _compose_name(lease: dict, kind: str) -> str:
+    if kind not in _COMPOSE_KINDS or not _RUN.fullmatch(lease["run_id"]):
+        raise ResourceError("invalid Compose resource scope")
+    return lease["run_id"] if kind == "container" else f"{lease['run_id']}-{kind}"
+
+
+def _listed_name(kind: str, name: str) -> bool:
+    listed = _docker(kind, "ls", "--filter", f"name={name}", "--format", "{{.Name}}").splitlines()
+    if listed.count(name) > 1:
+        raise ResourceError(f"ambiguous Compose {kind} name")
+    return name in listed
+
+
+def _inspect_object(kind: str, reference: str) -> dict:
+    response = json.loads(_docker(kind, "inspect", reference))
+    if not isinstance(response, list) or len(response) != 1 or not isinstance(response[0], dict):
+        raise ResourceError(f"ambiguous Docker {kind} inspection")
+    return response[0]
+
+
+def _compose_observation(lease: dict, kind: str) -> dict | None:
+    name = _compose_name(lease, kind)
+    if kind == "container":
+        candidates = _container_candidates(name)
+        if not candidates:
+            return None
+        info = _inspect_container(candidates[0])
+        labels = info["Config"].get("Labels") or {}
+        if (info["Id"] != candidates[0] or info["Name"] != "/" + name
+                or info["Image"] != lease["image"] or labels.get(_PROJECT_LABEL) != lease["run_id"]
+                or labels.get("com.docker.compose.service") != "job"):
+            raise ResourceError("Compose container ownership does not match")
+        identity = {"name": name, "id": info["Id"]}
+    else:
+        if not _listed_name(kind, name):
+            return None
+        info = _inspect_object(kind, name)
+        labels = info.get("Labels") or {}
+        if info["Name"] != name:
+            raise ResourceError(f"Compose {kind} name does not match")
+        if kind == "network":
+            if (not _CONTAINER.fullmatch(info["Id"]) or info["Driver"] != "bridge"
+                    or info["Internal"] is not True or info["Scope"] != "local"):
+                raise ResourceError("Compose network identity or isolation does not match")
+            identity = {"name": name, "id": info["Id"]}
+        else:
+            # Docker volumes lack immutable IDs. Use owner nonce and creation
+            # metadata, and require an isolated daemon without competing writers.
+            created = info.get("CreatedAt")
+            if (info["Driver"] != "local" or info["Scope"] != "local" or info.get("Options")
+                    or not isinstance(created, str) or not created or len(created) > 64):
+                raise ResourceError("Compose volume identity or local driver does not match")
+            identity = {"name": name, "created_at": created}
+    if labels.get(_LABEL) != lease["token"]:
+        raise ResourceError(f"Compose {kind} nonce does not match; resource preserved")
+    recorded = lease["compose_resources"].get(kind)
+    if recorded is not None and recorded != identity:
+        raise ResourceError(f"Compose {kind} identity changed; resource preserved")
+    return identity
+
+
+def _compose_config(lease: dict, command: list[str]) -> dict:
+    # Serialize literal argv, including dollar signs which Compose interpolates.
+    escaped = [value.replace("$", "$$") for value in command]
+    return {
+        "services": {"job": {
+            "container_name": lease["run_id"], "image": lease["image"], "pull_policy": "never",
+            "labels": {_LABEL: lease["token"]}, "entrypoint": escaped[:1], "command": escaped[1:],
+            "networks": ["qa"], "volumes": [{
+                "type": "volume", "source": "qa", "target": "/qa-data", "read_only": True,
+                "volume": {"nocopy": True},
+            }],
+            "read_only": True, "user": "65534:65534", "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"], "restart": "no", "healthcheck": {"disable": True},
+            "cpus": 0.25, "mem_limit": "64m", "pids_limit": 16,
+            "logging": {"driver": "local", "options": {"max-size": "64k", "max-file": "1"}},
+        }},
+        "networks": {"qa": {"name": _compose_name(lease, "network"), "external": True}},
+        "volumes": {"qa": {"name": _compose_name(lease, "volume"), "external": True}},
+    }
+
+
+def _create_compose(run_dir: Path, lease: dict, command: list[str], *, cli_config: Path,
+                    can_create: Callable[[], bool]) -> list[str] | None:
+    if _daemon() != lease["daemon"]:
+        raise ResourceError("Docker daemon changed since lease creation")
+    image = _inspect_object("image", lease["image"])
+    if image["Id"] != lease["image"] or image["Config"].get("Volumes"):
+        raise ResourceError("Compose image must be local, immutable and have no declared volumes")
+    if (_container_candidates(lease["run_id"])
+            or any(_listed_name(kind, _compose_name(lease, kind)) for kind in ("network", "volume"))):
+        raise ResourceError("Compose resource name conflicts with lease")
+    spec = run_dir / "scratch" / "compose.json"
+    spec_document = _compose_config(lease, command)
+    _persist(spec.parent, spec.name, spec_document)
+    spec_args = ("compose", "--project-name", lease["run_id"], "--project-directory", str(spec.parent),
+                 "--env-file", "/dev/null", "--file", str(spec))
+    # Resolve the generated model before creating any daemon resource.
+    normalized = json.loads(_docker(*spec_args, "config", "--format", "json", cli_config=cli_config))
+    service = normalized["services"]["job"]
+    expected = spec_document["services"]["job"]
+    # Compose v5 serializes literal dollar signs as doubled in `config`.
+    for key in ("entrypoint", "command"):
+        rendered = service.get(key) or []
+        if rendered not in (expected[key], [value.replace("$$", "$") for value in expected[key]]):
+            raise ResourceError("Compose did not preserve literal command argv")
+    nonce = f"{_LABEL}={lease['token']}"
+    intents = {
+        "network": ("network", "create", "--driver", "bridge", "--internal", "--label", nonce,
+                    _compose_name(lease, "network")),
+        "volume": ("volume", "create", "--driver", "local", "--label", nonce, _compose_name(lease, "volume")),
+        "container": (*spec_args, "create", "--no-build", "--no-recreate", "--pull", "never", "job"),
+    }
+    for kind in _COMPOSE_KINDS:
+        if not can_create():
+            return None
+        lease["compose_pending"] = kind
+        _persist(run_dir, "lease.json", lease)
+        if not can_create():
+            # No Docker command was issued for this durable reservation.
+            lease["compose_pending"] = None
+            _persist(run_dir, "lease.json", lease)
+            return None
+        observed = _docker(*intents[kind], cli_config=cli_config)
+        identity = _compose_observation(lease, kind)
+        if identity is None or (kind != "container" and observed != identity.get("id", identity["name"])):
+            raise ResourceError(f"Compose {kind} creation could not be confirmed")
+        lease["compose_resources"][kind] = identity
+        lease["compose_pending"] = None
+        _persist(run_dir, "lease.json", lease)
+    identity = lease["compose_resources"]["container"]["id"]
+    info = _inspect_container(identity)
+    config, host = info["Config"], info["HostConfig"]
+    if ((config.get("Entrypoint") or []) + (config.get("Cmd") or []) != command
+            or config["User"] != "65534:65534" or host["Privileged"]
+            or not host["ReadonlyRootfs"] or host.get("PortBindings") or host.get("PublishAllPorts")
+            or host.get("Binds") or host.get("CapAdd") or host["CapDrop"] != ["ALL"]
+            or not {"no-new-privileges", "no-new-privileges=true", "no-new-privileges:true"}.intersection(host.get("SecurityOpt") or [])
+            or host["NetworkMode"] not in {_compose_name(lease, "network"),
+                                           lease["compose_resources"]["network"]["id"]}
+            or [(m["Type"], m.get("Name"), m["Destination"], m["RW"]) for m in info["Mounts"]]
+            != [("volume", _compose_name(lease, "volume"), "/qa-data", False)]):
+        raise ResourceError("Compose container does not match the bounded QA configuration")
+    return _docker_argv("container", "start", "--attach", identity, cli_config=cli_config)
+
+
+def _cleanup_compose(run_dir: Path, lease: dict) -> list[dict]:
+    kind = "compose"
+    try:
+        resources = lease["compose_resources"]
+        pending = lease["compose_pending"]
+        if (not isinstance(resources, dict) or set(resources) != set(_COMPOSE_KINDS[:len(resources)])
+                or (pending is not None and (len(resources) == len(_COMPOSE_KINDS)
+                                              or pending != _COMPOSE_KINDS[len(resources)]))):
+            raise ResourceError("invalid Compose resource journal")
+        for registered_kind, item in resources.items():
+            field = "created_at" if registered_kind == "volume" else "id"
+            if (not isinstance(item, dict) or set(item) != {"name", field}
+                    or item["name"] != _compose_name(lease, registered_kind)
+                    or not isinstance(item[field], str) or not item[field] or len(item[field]) > 64
+                    or (field == "id" and not _CONTAINER.fullmatch(item[field]))):
+                raise ResourceError("invalid Compose resource identity in journal")
+        if not resources and pending is None:
+            return []
+        if _daemon() != lease["daemon"]:
+            raise ResourceError("Docker daemon changed since lease creation")
+        if pending is not None:
+            kind = pending
+            candidate = _compose_observation(lease, kind)
+            if candidate is None:
+                raise ResourceError(f"Compose {kind} creation outcome is uncertain")
+            resources[kind] = candidate
+            lease["compose_pending"] = None
+            _persist(run_dir, "lease.json", lease)
+        for kind in reversed(_COMPOSE_KINDS):
+            recorded = resources.get(kind)
+            if recorded is None:
+                continue
+            identity = _compose_observation(lease, kind)
+            if identity is None:
+                if kind == "container" and _registered_container(recorded["id"]):
+                    raise ResourceError("registered Compose container changed name; resource preserved")
+                continue
+            reference = identity.get("id", identity["name"])
+            if kind == "container" and _inspect_container(reference)["State"]["Running"]:
+                _docker("container", "stop", "--time", "1", reference)
+            _docker(kind, "rm", reference)
+            if (_compose_observation(lease, kind) is not None
+                    or (kind == "container" and _registered_container(reference))):
+                raise ResourceError(f"Compose {kind} still present after removal")
+    except (ResourceError, KeyError, TypeError, ValueError, IndexError, OSError) as exc:
+        return [{"kind": kind, "reason": str(exc)}]
+    return []
 
 
 def _cleanup(run_dir: Path, lease: dict, scratch_fd: int | None = None,
              *, processes_settled: bool = False) -> list[dict]:
-    left = []
+    left = _cleanup_compose(run_dir, lease) if lease.get("compose") else []
     if lease["docker_stage"] != "none":
         try:
             owned = _owned_container(lease)
@@ -445,10 +655,12 @@ def _read_receipt(run_dir: Path, lease: dict) -> dict:
             or receipt.get("run_id") != lease["run_id"] or receipt.get("started_at") != lease["created"]
             or receipt.get("command_sha256") != lease["command_sha256"]
             or receipt.get("lease_sha256") != _lease_digest(lease)
+            or (lease.get("compose") and (receipt.get("adapter") != "compose"
+                                         or receipt.get("owned_resources") != lease["compose_resources"]))
             or type(finished) is not int or finished < lease["created"]
             or type(receipt.get("job_exit_code")) is not int
             or not isinstance(left, list)
-            or any(not isinstance(item, dict) or item.get("kind") not in {"container", "process", "scratch"} for item in left)
+            or any(not isinstance(item, dict) or item.get("kind") not in {"container", "network", "volume", "compose", "process", "scratch"} for item in left)
             or (disposition, receipt.get("exit_code")) !=
             (("unresolved", 70) if left else ("closed", receipt["job_exit_code"]))):
         raise ResourceError("cleanup receipt is inconsistent or detached from its lease")
@@ -486,7 +698,9 @@ def _finish(run_dir: Path, lease: dict, outcome: str, code: int, left: list[dict
                "command_sha256": lease["command_sha256"], "lease_sha256": _lease_digest(lease),
                "stop_reason": reason or outcome,
                "started_at": lease["created"], "finished_at": time.time_ns(),
-               "adapter": "docker" if lease["image"] else "process"}
+               "adapter": "compose" if lease.get("compose") else "docker" if lease["image"] else "process"}
+    if lease.get("compose"):
+        receipt["owned_resources"] = lease["compose_resources"]
     _persist(run_dir, f"receipt.{receipt['finished_at']}.json", receipt)
     _persist(run_dir, "receipt.json", receipt)
     return receipt
@@ -523,7 +737,7 @@ def _wait(child: subprocess.Popen, log, deadline: float, cancelled: list[int],
 
 
 def _new_lease(state: Path, task_id: str, command: list[str], image: str | None,
-               max_active: int) -> tuple[Path, dict]:
+               max_active: int, compose: bool = False) -> tuple[Path, dict]:
     with _lock(state, create=True):
         active = 0
         for run_dir in state.iterdir():
@@ -551,13 +765,16 @@ def _new_lease(state: Path, task_id: str, command: list[str], image: str | None,
                  "command_sha256": hashlib.sha256(json.dumps(command).encode()).hexdigest(),
                  "image": image, "daemon": _daemon() if image else None,
                  "docker_stage": "none", "scratch": None}
+        if compose:
+            lease.update(compose=True, compose_pending=None, compose_resources={})
         run_dir.mkdir(mode=0o700)
         _persist(run_dir, "lease.json", lease)
         return run_dir, lease
 
 
 def run(state: Path, task_id: str, command: list[str], *, timeout: float,
-        cwd: Path | None = None, image: str | None = None, max_active: int = 2) -> dict:
+        cwd: Path | None = None, image: str | None = None, max_active: int = 2,
+        compose: bool = False) -> dict:
     """Run trusted argv and preserve observational receipts outside scratch."""
     if (not isinstance(task_id, str) or not _TASK.fullmatch(task_id)
             or not command or len(command) > 128
@@ -565,12 +782,14 @@ def run(state: Path, task_id: str, command: list[str], *, timeout: float,
         raise ResourceError("invalid task ID or argv")
     if not math.isfinite(timeout) or not 0 < timeout <= 3600 or not 1 <= max_active <= 8:
         raise ResourceError("invalid QA run budget")
+    if type(compose) is not bool or (compose and not image):
+        raise ResourceError("Compose requires a pinned local image ID")
     if image and not _IMAGE.fullmatch(image):
         raise ResourceError("pinned local image ID required")
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         raise ResourceError("Linux pidfd support required")
     state = _private_directory(Path(state), create=True)
-    run_dir, lease = _new_lease(state, task_id, command, image, max_active)
+    run_dir, lease = _new_lease(state, task_id, command, image, max_active, compose)
     cancelled = []
     previous = {signum: signal.signal(signum, lambda stop, _: cancelled.append(stop)) for signum in _STOP}
     try:
@@ -633,9 +852,19 @@ def _supervise(state: Path, run_id: str) -> int:
         _persist(scratch, ".owner.json", {"token": lease["token"]})
         lease["scratch"] = _scratch_identity(scratch)
         _persist(run_dir, "lease.json", lease)
-        if lease["image"] and not cancelled and _same_owner(lease):
-            command = _create_container(run_dir, lease, command)
-        env = {**_docker_env(), "TMPDIR": str(scratch)}
+
+        def can_create() -> bool:
+            return not cancelled and _same_owner(lease) and time.monotonic() < deadline
+
+        cli_config = None
+        if lease["image"] and can_create():
+            cli_config = scratch / "docker-cli"
+            cli_config.mkdir(mode=0o700)
+            if lease.get("compose"):
+                command = _create_compose(run_dir, lease, command, cli_config=cli_config, can_create=can_create)
+            else:
+                command = _create_container(run_dir, lease, command, cli_config=cli_config)
+        env = {**_docker_env(cli_config), "TMPDIR": str(scratch)}
         if cancelled:
             code, outcome = 128 + cancelled[0], "cancelled"
         elif not _same_owner(lease):
@@ -643,6 +872,8 @@ def _supervise(state: Path, run_id: str) -> int:
         elif time.monotonic() >= deadline:
             code, outcome = 124, "timeout"
         else:
+            if command is None:
+                raise ResourceError("Compose creation did not yield a verified start command")
             lease["job_intent"] = True
             _persist(run_dir, "lease.json", lease)
             log_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -652,8 +883,13 @@ def _supervise(state: Path, run_id: str) -> int:
                                          start_new_session=True)
                 code, outcome, truncated = _wait(child, log, deadline, cancelled, lease)
         if lease["image"] and child is not None and outcome in {"passed", "failed"}:
-            owned = _owned_container(lease)
-            status = _inspect_container(owned[0])["State"] if owned else None
+            if lease.get("compose"):
+                owned = _compose_observation(lease, "container")
+                identity = owned["id"] if owned else None
+            else:
+                owned = _owned_container(lease)
+                identity = owned[0] if owned else None
+            status = _inspect_container(identity)["State"] if identity else None
             if not status or status["Status"] != "exited" or status["Error"]:
                 code = 127
                 raise ResourceError("container command exit could not be confirmed")
@@ -716,7 +952,10 @@ def reconcile(state: Path, run_id: str, *, apply: bool = False) -> dict:
                     "scope": {"scratch": {"path": f"{run_id}/scratch", "device_inode": lease["scratch"],
                                           "quarantine_path": f"{run_id}/{_quarantine_name(lease)}"},
                               "container": {"name": run_id, "id": lease.get("container_id")}
-                              if lease["image"] else None,
+                              if lease["image"] and not lease.get("compose") else None,
+                              **({"compose": {"project": run_id, "pending": lease["compose_pending"],
+                                               "registered": lease["compose_resources"]}}
+                                 if lease.get("compose") else {}),
                               "processes": "unverified" if lease.get("job_intent") else "not_started"}}
         processes_settled = receipt is not None and not any(item["kind"] == "process" for item in receipt["left"])
         left = _cleanup(run_dir, lease, processes_settled=processes_settled)
@@ -733,6 +972,7 @@ def main(argv: list[str] | None = None) -> int:
     start.add_argument("--task", required=True)
     start.add_argument("--timeout", type=float, required=True)
     start.add_argument("--image")
+    start.add_argument("--compose", action="store_true")
     start.add_argument("command", nargs=argparse.REMAINDER)
     recover = sub.add_parser("reconcile")
     recover.add_argument("run_id")
@@ -741,7 +981,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.action == "run":
             command = args.command[1:] if args.command[:1] == ["--"] else args.command
-            receipt = run(args.state, args.task, command, timeout=args.timeout, image=args.image)
+            receipt = run(args.state, args.task, command, timeout=args.timeout, image=args.image,
+                          compose=args.compose)
         else:
             receipt = reconcile(args.state, args.run_id, apply=args.apply)
     except (ResourceError, OSError, ValueError, KeyError, TypeError) as exc:
