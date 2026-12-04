@@ -401,7 +401,7 @@ def _create_container(run_dir: Path, lease: dict, command: list[str], *, cli_con
                        "--no-healthcheck", "--user", "65534:65534",
                        "--cpus", "0.25", "--memory", "64m", "--pids-limit", "16",
                        "--log-driver", "local", "--log-opt", "max-size=64k",
-                       "--log-opt", "max-file=1", "--entrypoint", command[0],
+                       "--log-opt", "max-file=1", "--log-opt", "compress=false", "--entrypoint", command[0],
                        lease["image"], *command[1:])
     owned = _owned_container(lease)
     if not owned or identity != owned[0]:
@@ -490,7 +490,9 @@ def _compose_config(lease: dict, command: list[str]) -> dict:
             "read_only": True, "user": "65534:65534", "cap_drop": ["ALL"],
             "security_opt": ["no-new-privileges:true"], "restart": "no", "healthcheck": {"disable": True},
             "cpus": 0.25, "mem_limit": "64m", "pids_limit": 16,
-            "logging": {"driver": "local", "options": {"max-size": "64k", "max-file": "1"}},
+            "logging": {"driver": "local", "options": {
+                "max-size": "64k", "max-file": "1", "compress": "false",
+            }},
         }},
         "networks": {"qa": {"name": _compose_name(lease, "network"), "external": True}},
         "volumes": {"qa": {"name": _compose_name(lease, "volume"), "external": True}},

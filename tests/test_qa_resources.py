@@ -418,6 +418,31 @@ def _fake_project():
     }
 
 
+def test_single_log_file_disables_incompatible_default_compression(tmp_path, monkeypatch):
+    lease = _fake_project()
+    service = qa._compose_config(lease, ["/bin/sh"])["services"]["job"]
+    assert service["logging"]["options"] == {
+        "max-size": "64k", "max-file": "1", "compress": "false",
+    }
+    calls = []
+    identity = "4" * 64
+
+    def docker(*args, **kwargs):
+        calls.append(args)
+        if args[:2] == ("image", "inspect"):
+            return json.dumps([{"Id": lease["image"], "Config": {}}])
+        return identity
+
+    monkeypatch.setattr(qa, "_daemon", lambda: lease["daemon"])
+    monkeypatch.setattr(qa, "_container_candidates", lambda *_: [])
+    monkeypatch.setattr(qa, "_docker", docker)
+    monkeypatch.setattr(qa, "_owned_container", lambda *_: (identity, False))
+    monkeypatch.setattr(qa, "_persist", lambda *_: None)
+    qa._create_container(tmp_path, lease, ["/bin/sh"], cli_config=tmp_path)
+    creation, = [args for args in calls if args[:2] == ("container", "create")]
+    assert "compress=false" in creation
+
+
 def test_compose_requires_local_image_and_limits_mounts(tmp_path):
     with pytest.raises(qa.ResourceError, match="pinned local image"):
         qa.run(tmp_path / "state", "fixture", ["/bin/sh"], timeout=1, compose=True)
