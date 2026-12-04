@@ -70,7 +70,7 @@ resource inventory. A caller-created JSON file grants no authority. Leave the
 profile unchanged to roll back use. Recover a known outstanding run first, and
 keep the journal and receipts for the task.
 
-## Local Docker support and remaining evidence
+## Local Docker and Compose
 
 The optional single-container backend uses the existing local Unix socket and
 an immutable, already-present image ID. It checks the daemon identity and
@@ -79,9 +79,37 @@ name, image and nonce label. It stops and removes one verified container by
 ID, with no volumes or network created for the run. Image-declared volumes are
 rejected. The container uses no network, mounts, capabilities or healthcheck,
 with a read-only root, unprivileged user, and CPU, memory, PIDs and logs capped.
-Shares, Compose projects and independently created Docker networks and volumes
-need their own ownership adapters and tests before they can enter this cleanup
-path. Neither a matching name prefix nor a caller-provided label alone suffices.
+An additional `--compose` mode generates a single-service project from the
+same trusted argv and local immutable image ID. The journal records each
+creation intent before the operation and the observed identity before use.
+The Engine creates one internal bridge network and a local volume with no
+driver options. The generated Compose project then references both by their
+exact names and mounts the volume read-only without copying image files.
+Compose creates the job without builds or pulls. The runner checks the
+resulting argv and container settings before starting the exact container ID.
+There are no host mounts, user-supplied Compose manifests, published ports
+or external project resources. Docker commands use empty, runner-owned CLI
+config directories, including when discovering the system Compose plugin.
+Use a trusted system Docker CLI and Compose plugin. The runner checks its
+owner, cancellation and time budget before each creation. An already issued
+Docker command can still complete during cancellation and must be reconciled.
+
+Cleanup stops and removes the registered container, then removes the
+registered volume and network. It checks exact IDs for containers/networks
+and matches the volume name, driver, nonce and creation timestamp immediately
+before removing it. Docker Engine does not expose immutable volume IDs or
+an atomic compare-and-delete operation. Use Compose mode on an isolated,
+disposable daemon exclusive to the trial. An operator with concurrent daemon
+write access could replace a volume between inspection and removal. The
+journal safely preserves a mismatch it can observe. A missing resource after
+an unconfirmed creation keeps the lease unresolved until independent
+reconciliation. There is no project-wide down, force flag or prune.
+
+```sh
+python -m aak.qa_resources --state /absolute/path/to/private-journal \
+  run --task example-compose --timeout 30 --compose --image sha256:APPROVED_LOCAL_IMAGE_ID \
+  -- /bin/sh -c 'test -d /qa-data'
+```
 
 Linux with pidfd and atomic no-replace rename support is required. The operator
 must keep the journal and its quarantine exclusive to the trusted runner.
@@ -97,6 +125,18 @@ AAK_QA_TEST_IMAGE=sha256:APPROVED_LOCAL_IMAGE_ID \
   python -m pytest -q tests/test_qa_resources.py -k real_docker
 ```
 
-The second command requires a verified local image with `/bin/sh` and a
-runner that already has Docker socket access. A skipped or denied fixture
+The second command requires a verified local image with `/bin/sh`, the
+Compose plugin, and a disposable runner with existing Docker socket access.
+It exercises Docker and Compose success, failure, timeout, cancellation and
+owner loss. The Compose tests also reconcile a real network after its owner
+dies before recording the observed identity, and verify a separate control
+project is preserved. The hosted job records the tested Git SHA, image digest,
+runtime versions, fixture outcomes and before/after inventory equality.
+Hosted artifacts are configured for seven days. A skipped or denied fixture
 provides no Docker runtime evidence.
+
+The hosted fixture uses the [Docker Official BusyBox image for linux/amd64](https://hub.docker.com/layers/library/busybox/1.37.0-musl/images/sha256-dc88b80842580654294472735332ec7c7789a4010ec9a68b69f9b88c19abede6)
+by manifest digest. The image contains BusyBox 1.37.0 with musl and has one
+compressed layer of under 1 MiB. BusyBox is [GPLv2](https://busybox.net/license.html).
+The job uses the image for disposable QA and does not distribute it in a kit
+package.
