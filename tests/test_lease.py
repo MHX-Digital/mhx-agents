@@ -425,6 +425,179 @@ def test_worktree_replaced_with_same_ref_and_head_remains_reserved(tmp_path):
         ledger.close(current.fence, root, disposition="cancelled")
 
 
+def change_gitfile_metadata(gitfile):
+    original = gitfile.stat()
+    os.chmod(gitfile, original.st_mode ^ 0o100)
+    os.chmod(gitfile, original.st_mode)
+    current = gitfile.stat()
+    assert (original.st_dev, original.st_ino, original.st_mtime_ns) == (
+        current.st_dev, current.st_ino, current.st_mtime_ns,
+    )
+    assert current.st_ctime_ns > original.st_ctime_ns
+
+
+def generation_witness(previous, history):
+    # Supply a trusted host witness in these disposable ledger fixtures.
+    ctime = previous.checkout.worktree_generation[-1]
+    return lease_module.WorktreeGenerationWitness(ctime - 2, ctime - 1, DIGEST)
+
+
+def test_generation_reconciliation_keeps_confirmed_promotion_and_audit(tmp_path):
+    root = repository(tmp_path)
+    db_path = tmp_path / "ledger.sqlite"
+    configured = {
+        "integration_gate": lambda lease, candidate: gate_from_local_git(root, candidate),
+        "observe_merge": lambda candidate: detect_merge(root, candidate),
+    }
+    ledger = store(db_path, **configured)
+    lease, worktree = checkout(root, ledger, tmp_path)
+    task = lease.request.task_id
+    candidate = Candidate(task, lease.request.repo, 1, lease.request.branch, "test",
+                          git(root, "rev-parse", "test"), lease.checkout.head_sha)
+    promotion, fresh = ledger.prepare_promotion(lease.fence, candidate)
+    assert fresh
+    git(root, "switch", "test")
+    git(root, "merge", "--no-ff", "--no-edit", lease.request.branch)
+    confirmed = ledger.confirm_promotion(lease.fence, promotion.intent_id)
+    gitfile = worktree / ".git"
+    content = gitfile.read_bytes()
+    change_gitfile_metadata(gitfile)
+    assert gitfile.read_bytes() == content
+    assert ledger.cleanup_plan(task, root).worktree_state == "preserve_generation_changed"
+
+    def observe(previous, history):
+        assert previous == lease and history == (confirmed,)
+        return generation_witness(previous, history)
+
+    receipt = ledger.reconcile_worktree_generation(lease.fence, root, observe=observe)
+    reopened = store(db_path, **configured)
+    assert reopened.generation_reconciliations(task) == (receipt,)
+    assert receipt.previous_generation == lease.checkout.worktree_generation
+    assert receipt.generation == reopened.inspect(task).checkout.worktree_generation
+    assert receipt.head_sha == lease.checkout.head_sha
+    assert receipt.witness.evidence_sha256 == DIGEST
+    assert reopened.require_active(lease.fence).fence == lease.fence
+    assert reopened.cleanup_plan(task, root).worktree_state == "preserve_unmerged"
+    assert reopened.prepare_promotion(lease.fence, candidate) == (confirmed, False)
+    with pytest.raises(LeaseError, match="no newer"):
+        reopened.reconcile_worktree_generation(lease.fence, root, observe=observe)
+    assert reopened.generation_reconciliations(task) == (receipt,)
+
+
+@pytest.mark.parametrize("change", ["replace", "rewrite", "dirty", "new_birth"])
+def test_generation_reconciliation_rejects_changed_identity_or_content(tmp_path, change):
+    root = repository(tmp_path)
+    ledger = store(tmp_path / "ledger.sqlite")
+    lease, worktree = checkout(root, ledger, tmp_path)
+    gitfile = worktree / ".git"
+    witness = generation_witness
+    if change == "replace":
+        replacement = worktree / "replacement"
+        replacement.write_bytes(gitfile.read_bytes())
+        replacement.replace(gitfile)
+        assert gitfile.stat().st_ino != lease.checkout.worktree_generation[3]
+        assert git(worktree, "rev-parse", "HEAD") == lease.checkout.head_sha
+    elif change == "rewrite":
+        gitfile.write_bytes(gitfile.read_bytes())
+        assert gitfile.stat().st_ino == lease.checkout.worktree_generation[3]
+    else:
+        change_gitfile_metadata(gitfile)
+        if change == "dirty":
+            (worktree / "private.cache").write_text("untracked operator data")
+        else:
+            witness = lambda previous, history: replace(
+                generation_witness(previous, history), gitfile_birth_ns=gitfile.stat().st_ctime_ns,
+            )
+    assert ledger.cleanup_plan(lease.request.task_id, root).worktree_state == "preserve_generation_changed"
+    with pytest.raises(LeaseError, match="identity|contents|birth|write time"):
+        ledger.reconcile_worktree_generation(lease.fence, root, observe=witness)
+    assert ledger.inspect(lease.request.task_id) == lease
+    assert ledger.generation_reconciliations(lease.request.task_id) == ()
+
+
+def test_generation_reconciliation_requires_host_fence_and_resolved_effects(tmp_path):
+    root = repository(tmp_path)
+    db_path = tmp_path / "ledger.sqlite"
+    ledger = store(db_path, integration_gate=lambda lease, candidate: gate_from_local_git(root, candidate))
+    lease, worktree = checkout(root, ledger, tmp_path)
+    change_gitfile_metadata(worktree / ".git")
+    unprotected = store(db_path, closure_fence=None)
+    with pytest.raises(LeaseError, match="host fence"):
+        unprotected.reconcile_worktree_generation(lease.fence, root, observe=generation_witness)
+    with pytest.raises(LeaseError, match="host evidence"):
+        ledger.reconcile_worktree_generation(lease.fence, root, observe=lambda *args: None)
+    candidate = Candidate(lease.request.task_id, lease.request.repo, 1, lease.request.branch, "test",
+                          git(root, "rev-parse", "test"), lease.checkout.head_sha)
+    ledger.prepare_promotion(lease.fence, candidate)
+    with pytest.raises(LeaseError, match="promotion outcome"):
+        ledger.reconcile_worktree_generation(lease.fence, root, observe=generation_witness)
+    assert ledger.inspect(lease.request.task_id) == lease
+
+
+def test_staging_advance_uses_only_one_independently_verified_pair(tmp_path):
+    root = repository(tmp_path)
+    db_path = tmp_path / "ledger.sqlite"
+    configured = {
+        "integration_gate": lambda lease, candidate: gate_from_local_git(root, candidate),
+        "observe_merge": lambda candidate: detect_merge(root, candidate),
+    }
+    ledger = store(db_path, **configured)
+    lease, _ = checkout(root, ledger, tmp_path)
+    scope = lease.request
+    first = Candidate(scope.task_id, scope.repo, 1, scope.branch, "test",
+                      git(root, "rev-parse", "test"), lease.checkout.head_sha)
+    intent, fresh = ledger.prepare_promotion(lease.fence, first)
+    assert fresh
+    git(root, "switch", "test")
+    git(root, "merge", "--no-ff", "--no-edit", scope.branch)
+    observed = ledger.confirm_promotion(lease.fence, intent.intent_id)
+
+    git(root, "switch", "-c", "work/separate-review")
+    (root / "policy.txt").write_text("reviewed maintenance\n", encoding="utf-8")
+    git(root, "add", "policy.txt")
+    git(root, "commit", "-m", "reviewed maintenance")
+    admitted = Candidate("maintenance", scope.repo, 2, "work/separate-review", "test",
+                         observed.observed.result_sha, git(root, "rev-parse", "HEAD"))
+    git(root, "switch", "test")
+    git(root, "merge", "--no-ff", "--no-edit", admitted.source_ref)
+    bridge = ObservedMerge(admitted, git(root, "rev-parse", "test"), DIGEST)
+    promote = Candidate(scope.task_id, scope.repo, 3, "test", "main",
+                        git(root, "rev-parse", "main"), bridge.result_sha)
+
+    with pytest.raises(LeaseError, match="next fenced stage"):
+        ledger.prepare_promotion(lease.fence, promote)
+    with pytest.raises(LeaseError, match="host evidence"):
+        ledger.record_staging_advance(lease.fence, root, promote, staged_merge=bridge, observe=lambda *args: None)
+    with pytest.raises(LeaseError, match="exact|parents"):
+        ledger.record_staging_advance(lease.fence, root, promote,
+                                      staged_merge=replace(bridge, candidate=replace(admitted, head_sha=first.head_sha)),
+                                      observe=lambda *args: DIGEST)
+    assert ledger.staging_advance(scope.task_id) is None
+
+    def observe(previous, history, pair, staging_merge):
+        assert previous == lease and history == (observed,)
+        assert pair == promote and staging_merge == bridge
+        return DIGEST
+
+    receipt = ledger.record_staging_advance(lease.fence, root, promote, staged_merge=bridge, observe=observe)
+    reopened = store(db_path, **configured)
+    assert reopened.staging_advance(scope.task_id) == receipt
+    assert reopened.record_staging_advance(lease.fence, root, promote, staged_merge=bridge, observe=observe) == receipt
+    assert reopened.promotions(scope.task_id) == (observed,)
+    with pytest.raises(LeaseError, match="parameters changed"):
+        reopened.record_staging_advance(lease.fence, root, replace(promote, pr=4), staged_merge=bridge, observe=observe)
+    with pytest.raises(LeaseError, match="next fenced stage"):
+        reopened.prepare_promotion(lease.fence, replace(promote, head_sha=observed.observed.result_sha))
+    with pytest.raises(LeaseError, match="next fenced stage"):
+        reopened.prepare_promotion(lease.fence, replace(promote, pr=4))
+    with pytest.raises(LeaseError, match="trusted passing gate"):
+        store(db_path).prepare_promotion(lease.fence, promote)
+    main_intent, fresh = reopened.prepare_promotion(lease.fence, promote)
+    assert fresh
+    assert reopened.prepare_promotion(lease.fence, promote) == (main_intent, False)
+    assert reopened.promotions(scope.task_id)[0] == observed
+
+
 def test_original_worktree_moved_to_another_registered_path_is_not_absent(tmp_path):
     root = repository(tmp_path)
     ledger = store(tmp_path / "ledger.sqlite")

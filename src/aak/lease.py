@@ -26,6 +26,7 @@ class LeaseError(ValueError):
 
 _MAX_WORKTREE_BYTES = 512 * 1024 * 1024
 _MAX_WORKTREE_FILES = 20000
+_MAX_GITFILE_BYTES = 4096
 
 
 def _json(value) -> str:
@@ -206,6 +207,43 @@ class Closure:
     delivered_sha: str | None
 
 
+@dataclass(frozen=True)
+class WorktreeGenerationWitness:
+    """Host evidence for precise creation times and reconciled task effects."""
+
+    worktree_birth_ns: int
+    gitfile_birth_ns: int
+    evidence_sha256: str
+
+    def __post_init__(self):
+        if (any(type(value) is not int or value <= 0 for value in (self.worktree_birth_ns, self.gitfile_birth_ns))
+                or not _digest(self.evidence_sha256)):
+            raise LeaseError("invalid trusted worktree generation evidence")
+
+
+@dataclass(frozen=True)
+class WorktreeGenerationReconciliation:
+    task_id: str
+    lease_version: int
+    previous_generation: tuple[int, int, int, int, int]
+    generation: tuple[int, int, int, int, int]
+    head_sha: str
+    gitfile_sha256: str
+    promotion_history_sha256: str
+    witness: WorktreeGenerationWitness
+    observed_at: int
+
+
+@dataclass(frozen=True)
+class StagingAdvance:
+    lease_version: int
+    prior_merge_sha: str
+    candidate: Candidate
+    staged_merge: ObservedMerge
+    tree_sha: str
+    evidence_sha256: str
+
+
 class LeaseStore:
     def __init__(
         self,
@@ -237,6 +275,17 @@ class LeaseStore:
                     intent_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, repo TEXT NOT NULL,
                     pr INTEGER NOT NULL, candidate TEXT NOT NULL, gate TEXT NOT NULL, observation TEXT,
                     UNIQUE(repo,pr)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS aak_generation_reconciliations (
+                    task_id TEXT NOT NULL, previous_ctime_ns INTEGER NOT NULL, receipt TEXT NOT NULL,
+                    PRIMARY KEY(task_id, previous_ctime_ns)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS aak_staging_advances (
+                    task_id TEXT PRIMARY KEY, receipt TEXT NOT NULL
                 )
             """)
             value = _json(asdict(policy))
@@ -404,9 +453,82 @@ class LeaseStore:
         source = prior.candidate.target_ref if prior else lease.request.branch
         head = prior.observed.result_sha if prior else lease.checkout.head_sha
         target = self.policy.targets[len(applied)]
+        advance = self.staging_advance(lease.request.task_id) if len(applied) == 1 else None
+        if advance is not None:
+            if (advance.lease_version != lease.fence.version or advance.prior_merge_sha != head
+                    or advance.candidate != candidate):
+                raise LeaseError("integration candidate does not match the next fenced stage")
+            head = advance.staged_merge.result_sha
         if (candidate.source_ref, candidate.head_sha, candidate.target_ref) != (source, head, target):
             raise LeaseError("integration candidate does not match the next fenced stage")
         return None
+
+    def record_staging_advance(
+        self, fence: Fence, repo_path: Path, candidate: Candidate, *, staged_merge: ObservedMerge,
+        observe: Callable[[Lease, tuple[Promotion, ...], Candidate, ObservedMerge], str | None],
+    ) -> StagingAdvance:
+        """Bind one separately reviewed staging merge to the next exact promotion pair."""
+        lease = self._bound(fence)
+        history = self.promotions(fence.task_id)
+        existing = self.staging_advance(fence.task_id)
+        if existing is not None:
+            if (existing.lease_version != fence.version or existing.candidate != candidate
+                    or existing.staged_merge != staged_merge):
+                raise LeaseError("recorded staging advance parameters changed")
+            return existing
+        if (len(self.policy.targets) < 2 or len(history) != 1 or history[0].observed is None
+                or history[0].observed.outcome != "merged" or lease.checkout is None
+                or not lease.checkout.branch_created or not lease.checkout.worktree_created):
+            raise LeaseError("staging advance requires an owned checkout and one reconciled first merge")
+        if self.closure_fence is None:
+            raise LeaseError("trusted Git host fence required before staging advance")
+        first, second = self.policy.targets[:2]
+        prior = history[0]
+        reviewed = staged_merge.candidate
+        if ((candidate.task_id, candidate.repo, candidate.source_ref, candidate.target_ref) != (
+                lease.request.task_id, lease.request.repo, first, second,
+            ) or prior.candidate.target_ref != first or prior.candidate.head_sha != lease.checkout.head_sha
+                or (reviewed.repo, reviewed.target_ref, reviewed.base_sha) != (
+                    candidate.repo, first, prior.observed.result_sha,
+                ) or staged_merge.result_sha != candidate.head_sha or staged_merge.outcome != "merged"
+                or not _digest(staged_merge.receipt_sha256) or not _id(reviewed.task_id)
+                or reviewed.task_id == candidate.task_id or reviewed.source_ref in (*self.policy.targets, lease.request.branch)
+                or len({candidate.pr, reviewed.pr, prior.candidate.pr}) != 3):
+            raise LeaseError("staging advance does not bind the exact separate staging merge and next PR")
+        root = Path(_path(os.fspath(repo_path)))
+        with self.closure_fence(lease, root):
+            report = inspect_cleanup(lease, root, None)
+            if (report.branch_state, report.worktree_state) != ("preserve_unmerged", "preserve_unmerged"):
+                raise LeaseError("staging advance requires the original clean task checkout")
+            parents = _git_output(root, "rev-list", "--parents", "-n", "1", candidate.head_sha).decode().split()
+            if parents != [candidate.head_sha, reviewed.base_sha, reviewed.head_sha]:
+                raise LeaseError("staging advance does not have the exact verified merge parents")
+            tree = _git_output(root, "rev-parse", f"{candidate.head_sha}^{{tree}}").decode().strip()
+            evidence = observe(lease, history, candidate, staged_merge)
+            if not _digest(evidence):
+                raise LeaseError("trusted host evidence of exact staging validation is required")
+            with self._write():
+                if (self._bound(fence) != lease or self.promotions(fence.task_id) != history
+                        or self.staging_advance(fence.task_id) is not None):
+                    raise LeaseError("lease or promotion history changed during staging advance")
+                if inspect_cleanup(lease, root, None) != report:
+                    raise LeaseError("task checkout changed during staging advance")
+                self._bound(fence)
+                receipt = StagingAdvance(fence.version, reviewed.base_sha, candidate, staged_merge, tree, evidence)
+                self.db.execute("INSERT INTO aak_staging_advances(task_id,receipt) VALUES(?,?)",
+                                (fence.task_id, _json(asdict(receipt))))
+        return receipt
+
+    def staging_advance(self, task_id: str) -> StagingAdvance | None:
+        row = self.db.execute("SELECT receipt FROM aak_staging_advances WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            return None
+        body = json.loads(row[0])
+        body["candidate"] = Candidate(**body["candidate"])
+        staged = body["staged_merge"]
+        staged["candidate"] = Candidate(**staged["candidate"])
+        body["staged_merge"] = ObservedMerge(**staged)
+        return StagingAdvance(**body)
 
     def prepare_promotion(self, fence: Fence, candidate: Candidate) -> tuple[Promotion, bool]:
         """Reserve an exact PR promotion. True is issued only for a new intent."""
@@ -488,6 +610,74 @@ class LeaseStore:
         if lease is None:
             raise LeaseError("task lease missing")
         return inspect_cleanup(lease, repo_path, self._delivered(self.promotions(task_id)))
+
+    def reconcile_worktree_generation(
+        self, fence: Fence, repo_path: Path, *,
+        observe: Callable[[Lease, tuple[Promotion, ...]], WorktreeGenerationWitness | None],
+    ) -> WorktreeGenerationReconciliation:
+        """Recover a metadata change under the existing host resource fence."""
+        lease = self._bound(fence)
+        checkout = lease.checkout
+        if checkout is None or not checkout.branch_created or not checkout.worktree_created:
+            raise LeaseError("generation recovery requires a recorded, task-owned checkout")
+        previous = checkout.worktree_generation
+        if previous is None or self.closure_fence is None:
+            raise LeaseError("recorded generation and trusted Git host fence required before recovery")
+        history = self.promotions(fence.task_id)
+        if any(entry.observed is None for entry in history):
+            raise LeaseError("promotion outcome requires reconciliation before generation recovery")
+        root = Path(_path(os.fspath(repo_path)))
+        delivered = self._delivered(history)
+        with self.closure_fence(lease, root):
+            observation = _linked_gitfile(lease)
+            generation, mtime, gitfile_sha = observation
+            if generation[:4] != previous[:4]:
+                raise LeaseError("worktree or Gitfile physical identity changed")
+            if generation[-1] <= previous[-1]:
+                raise LeaseError("no newer Gitfile metadata generation to reconcile")
+            if mtime > previous[-1]:
+                raise LeaseError("Gitfile write time is newer than the recorded generation")
+            updated = replace(checkout, worktree_generation=generation)
+            refreshed = replace(lease, checkout=updated)
+            report = inspect_cleanup(refreshed, root, delivered)
+            if (report.branch_state not in {"preserve_unmerged", "preserve_checked_out"}
+                    or report.worktree_state not in {"preserve_unmerged", "eligible"}):
+                raise LeaseError("worktree identity, registration or contents are no longer consistent")
+            witness = observe(lease, history)
+            if not isinstance(witness, WorktreeGenerationWitness):
+                raise LeaseError("trusted host evidence of file identity and reconciled effects is required")
+            if max(witness.worktree_birth_ns, witness.gitfile_birth_ns) > previous[-1]:
+                raise LeaseError("worktree or Gitfile birth time is newer than the recorded generation")
+            with self._write():
+                if self._bound(fence) != lease or self.promotions(fence.task_id) != history:
+                    raise LeaseError("lease or promotion history changed during generation recovery")
+                if inspect_cleanup(refreshed, root, delivered) != report or _linked_gitfile(lease) != observation:
+                    raise LeaseError("Git resources changed during generation recovery")
+                self._bound(fence)
+                receipt = WorktreeGenerationReconciliation(
+                    fence.task_id, fence.version, previous, generation, checkout.head_sha, gitfile_sha,
+                    _hash([asdict(entry) for entry in history]), witness, self._now(),
+                )
+                self.db.execute(
+                    "INSERT INTO aak_generation_reconciliations(task_id,previous_ctime_ns,receipt) VALUES(?,?,?)",
+                    (fence.task_id, previous[-1], _json(asdict(receipt))),
+                )
+                self.db.execute("UPDATE aak_leases SET checkout=? WHERE task_id=?",
+                                (_json(asdict(updated)), fence.task_id))
+        return receipt
+
+    def generation_reconciliations(self, task_id: str) -> tuple[WorktreeGenerationReconciliation, ...]:
+        """Read the prior and replacement generations without modifying the lease."""
+        receipts = []
+        for (raw,) in self.db.execute(
+            "SELECT receipt FROM aak_generation_reconciliations WHERE task_id=? ORDER BY previous_ctime_ns", (task_id,),
+        ):
+            body = json.loads(raw)
+            body["previous_generation"] = tuple(body["previous_generation"])
+            body["generation"] = tuple(body["generation"])
+            body["witness"] = WorktreeGenerationWitness(**body["witness"])
+            receipts.append(WorktreeGenerationReconciliation(**body))
+        return tuple(receipts)
 
     def close(self, fence: Fence, repo_path: Path, *, disposition: str) -> Closure:
         if disposition not in {"completed", "cancelled"}:
@@ -576,6 +766,52 @@ def _worktree_generation(path: Path) -> tuple[int, int, int, int, int] | None:
     if not stat.S_ISREG(gitfile.st_mode):
         return None
     return directory.st_dev, directory.st_ino, gitfile.st_dev, gitfile.st_ino, gitfile.st_ctime_ns
+
+
+def _read_gitfile(directory_fd: int, name: str) -> tuple[os.stat_result, bytes]:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    with os.fdopen(fd, "rb") as handle:
+        before = os.fstat(handle.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or not 0 < before.st_size <= _MAX_GITFILE_BYTES:
+            raise LeaseError("linked Gitfile must be one bounded regular file")
+        contents = handle.read(_MAX_GITFILE_BYTES + 1)
+        after = os.fstat(handle.fileno())
+        if (before.st_size != len(contents) or before.st_ctime_ns != after.st_ctime_ns
+                or contents.count(b"\n") != 1 or not contents.endswith(b"\n")):
+            raise LeaseError("linked Gitfile changed or has invalid contents")
+        return after, contents
+
+
+def _linked_gitfile(lease: Lease) -> tuple[tuple[int, int, int, int, int], int, str]:
+    """Observe the original worktree's canonical forward and reverse Git links."""
+    worktree = Path(lease.request.worktree)
+    common = Path(lease.checkout.git_common_dir)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        worktree_fd = os.open(worktree, flags)
+        try:
+            directory = os.fstat(worktree_fd)
+            gitfile, contents = _read_gitfile(worktree_fd, ".git")
+            if not contents.startswith(b"gitdir: "):
+                raise LeaseError("invalid linked Gitfile destination")
+            admin = Path(_path(os.fsdecode(contents[len(b"gitdir: "):-1])))
+            if admin.parent != common / "worktrees":
+                raise LeaseError("linked Gitfile destination differs from the reserved Git store")
+            admin_fd = os.open(admin, flags)
+            try:
+                _, backlink = _read_gitfile(admin_fd, "gitdir")
+            finally:
+                os.close(admin_fd)
+            if backlink != os.fsencode(worktree / ".git") + b"\n":
+                raise LeaseError("linked Gitfile reverse registration differs from the reserved worktree")
+            generation = (directory.st_dev, directory.st_ino, gitfile.st_dev, gitfile.st_ino, gitfile.st_ctime_ns)
+            if _worktree_generation(worktree) != generation:
+                raise LeaseError("linked Gitfile identity changed during inspection")
+            return generation, gitfile.st_mtime_ns, hashlib.sha256(contents).hexdigest()
+        finally:
+            os.close(worktree_fd)
+    except (OSError, AttributeError, NotImplementedError) as exc:
+        raise LeaseError("linked worktree identity could not be verified") from exc
 
 
 def _worktree_absence(entries: list[dict[bytes, bytes]], generation: tuple[int, int, int, int, int]) -> str:
