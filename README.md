@@ -11,6 +11,8 @@ decisions, client adapters, and a verification CLI.
 The Python distribution is **`agent-architecture-kit`**. Its import namespace and
 command remain **`aak`**.
 
+Read the [security policy](SECURITY.md) and [privacy notice](PRIVACY.md).
+
 ## How the agent workflow fits together
 
 Agents come from your coding client. This repository supplies the controls and
