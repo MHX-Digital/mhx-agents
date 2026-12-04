@@ -266,7 +266,10 @@ def test_cap_and_path_boundaries(tmp_path):
     state = tmp_path / "state"
     proc = _spawn(state, "first", [sys.executable, "-c", "import time;time.sleep(30)"])
     try:
-        _until(lambda: _run_dir(state, "first"))
+        directory = _until(lambda: _run_dir(state, "first"))
+        # The journal lock can still be held when lease.json first appears.
+        # output.log opens after the supervisor launches outside that lock.
+        _until(lambda: (directory / "output.log").exists())
         with pytest.raises(qa.ResourceError, match="active or unresolved"):
             qa.run(state, "second", [sys.executable, "-c", ""], timeout=1, max_active=1)
         with pytest.raises(qa.ResourceError, match="valid QA run ID"):
