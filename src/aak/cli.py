@@ -319,6 +319,42 @@ def cmd_portfolio_scan(args) -> int:
     return 0
 
 
+def cmd_scan_impact(args) -> int:
+    from .scan.dependencies import report_impact
+
+    try:
+        result = report_impact(Path(args.repo_root).resolve(), args.commit, args.changed)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_feedback_evaluate(args) -> int:
+    from .duplication import evaluate_feedback
+
+    try:
+        result = evaluate_feedback(Path(args.baseline), Path(args.candidate), Path(args.map), Path(args.held_out))
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return int(bool(result["regressions"]))
+
+
+def cmd_portfolio_publish(args) -> int:
+    from .portfolio import publish_portfolio
+
+    try:
+        result = publish_portfolio(Path(args.root), Path(args.allowlist), Path(args.output), as_of=args.as_of)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
 def cmd_verify(args) -> int:
     from .verify import run_verify
 
@@ -452,6 +488,19 @@ def build_parser() -> argparse.ArgumentParser:
     scan_run.add_argument("--check", action="store_true")
     scan_run.set_defaults(func=cmd_scan_run)
 
+    impact = scan_sub.add_parser("impact", help="report bounded reverse impact from a local commit")
+    impact.add_argument("--repo-root", required=True)
+    impact.add_argument("--commit", required=True, help="full SHA of a local commit")
+    impact.add_argument("--changed", action="append", required=True, help="relative path; repeat for more than one")
+    impact.set_defaults(func=cmd_scan_impact)
+
+    feedback = sub.add_parser("feedback", help="read-only duplication policy evaluation")
+    feedback_sub = feedback.add_subparsers(dest="feedback_command", required=True)
+    evaluate = feedback_sub.add_parser("evaluate", help="compare baseline and candidate on held-out fixtures")
+    for field in ("baseline", "candidate", "map", "held-out"):
+        evaluate.add_argument(f"--{field}", required=True)
+    evaluate.set_defaults(func=cmd_feedback_evaluate)
+
     portfolio = sub.add_parser("portfolio", help="portfolio inventory commands")
     portfolio_sub = portfolio.add_subparsers(dest="portfolio_command", required=True)
     portfolio_scan = portfolio_sub.add_parser(
@@ -461,6 +510,13 @@ def build_parser() -> argparse.ArgumentParser:
     portfolio_scan.add_argument("--root", required=True, help="path to the projects directory to scan")
     portfolio_scan.add_argument("--json", action="store_true", help="machine-readable JSON output")
     portfolio_scan.set_defaults(func=cmd_portfolio_scan)
+
+    publish = portfolio_sub.add_parser("publish", help="replace an export from explicitly allowlisted commits")
+    publish.add_argument("--root", required=True, help="directory containing the selected checkouts")
+    publish.add_argument("--allowlist", required=True, help="versioned JSON allowlist")
+    publish.add_argument("--output", required=True, help="export path outside the checkout inventory root")
+    publish.add_argument("--as-of", help="timezone-aware observation time for deterministic replay")
+    publish.set_defaults(func=cmd_portfolio_publish)
 
     mcp_parser = sub.add_parser("mcp", help="MCP server commands")
     mcp_sub = mcp_parser.add_subparsers(dest="mcp_command", required=True)
