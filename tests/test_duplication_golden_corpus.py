@@ -158,3 +158,28 @@ def test_notification_incident_canonical_symbol_now_verifiable(golden_repo):
     )
     assert result["missingSymbols"] == []
     assert set(result["verifiedSymbols"]) == {"publish", "processPendingNotifications"}
+
+
+def test_optional_reviewed_policy_uses_existing_incident_format(golden_repo, monkeypatch):
+    from aak.hooks import prompt_submit_context
+
+    root, expected_commit = golden_repo
+    manifest = root / ".agent-architecture" / "project.yaml"
+    original = manifest.read_text()
+    manifest.write_text(original + "architecture:\n  duplicationMinimumComponentMatches: 2\n")
+    incident_path = root / "docs" / "architecture" / "DUPLICATION_INCIDENTS.json"
+    updated = [{**INCIDENTS[0], "acceptedAliases": ["conversation panel"]}, INCIDENTS[1]]
+    incident_path.write_text(json.dumps(updated))
+
+    request = "open conversation panel"
+    report = mcp_server_mod.check_duplication(request, expectedCommit=expected_commit)
+    assert report["matchedIncident"] == updated[0]
+    assert report["candidateComponents"] == []
+    assert "getOrCreateWorkspaceChat" in prompt_submit_context(root, request)
+
+    manifest.write_text(original)
+    incident_path.write_text(json.dumps(INCIDENTS))
+    monkeypatch.setattr(mcp_server_mod, "_manifest", None)
+    restored = mcp_server_mod.check_duplication(request, expectedCommit=expected_commit)
+    assert restored["matchedIncident"] is None
+    assert len(restored["candidateComponents"]) == 1

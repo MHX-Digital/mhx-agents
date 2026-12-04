@@ -60,6 +60,16 @@ public scope explicitly rather than silently checking off historical host work.
 8. **Specify remote identity and durable shared operations.** Address TLS, retention,
    distributed limits and human recovery before any remote production service.
 
+### Engineering preview follow-up
+
+[Local dependency, feedback, and portfolio reports](BACKLOG_TOOLS.md) tracks
+three source slices against the #20 criteria: bounded committed Python/SQL
+impact, reviewed alias/threshold evaluation, and an allowlisted export with
+explicit freshness and removal. Fictional CLI fixtures cover each slice.
+Independent review and intake, scope overlap, bounded execution, project shadow
+calibration, and shared remote identity have their own acceptance evidence.
+Keep the umbrella open until all required operational proofs are linked.
+
 ## Issue #39: CI acceptance
 
 | Original criterion | Evidence in this PR |

@@ -125,3 +125,140 @@ def scan_portfolio(root: Path) -> list[ProjectScore]:
         for entry in sorted(root.iterdir())
         if entry.is_dir() and not entry.name.startswith(".")
     ]
+
+
+def _commit_signals(files: dict[str, str], committed: datetime, checked: datetime) -> tuple[str, dict[str, bool]]:
+    language = next((label for marker, label in LANGUAGE_MARKERS if marker in files), "unknown")
+    signals = {
+        "aakManifest": ".agent-architecture/project.yaml" in files,
+        "structuredDocs": (
+            any(path.startswith(tuple(f"docs/{name}/" for name in DOC_DIR_NAMES)) for path in files)
+            or any(path in files for path in (
+                "docs/ARCHITECTURE_MAP.md", "ARCHITECTURE.md", "ARCHITECTURE_OVERVIEW.md",
+            ))
+        ),
+        "tests": any(
+            path.split("/")[0] in TEST_DIR_NAMES
+            or (path.count("/") <= 1 and path.rsplit("/", 1)[-1].startswith("test_") and path.endswith(".py"))
+            for path in files
+        ),
+        "ci": any(
+            path.startswith(".github/workflows/") and path.count("/") == 2 and path.endswith((".yaml", ".yml"))
+            for path in files
+        ),
+        "recentCommit": timedelta(0) <= checked - committed <= timedelta(days=RECENT_COMMIT_DAYS),
+    }
+    return language, signals
+
+
+def _timestamp(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("expected a timestamp with timezone")
+    result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if result.tzinfo is None:
+        raise ValueError("expected a timestamp with timezone")
+    return result.astimezone(timezone.utc)
+
+
+def publish_portfolio(root: Path, allowlist: Path, output: Path, *, as_of: str | None = None) -> dict:
+    """Replace a curated export with entries from explicitly selected Git commits.
+
+    The caller serializes publishing to an output. No siblings are enumerated,
+    and no repository files, hooks, or remotes are changed.
+    """
+    import hashlib
+    import re
+
+    from .duplication import read_json
+    from .index_lifecycle import _atomic_json
+    from .local_git import FULL_SHA, SourceError, commit_files, git_bytes, relative_path, require_commit, require_root
+
+    config, config_digest = read_json(allowlist)
+    if not isinstance(config, dict) or config.get("schemaVersion") != "1.0":
+        raise ValueError("expected a versioned portfolio allowlist")
+    projects = config.get("projects")
+    if not isinstance(projects, list) or len(projects) > 32:
+        raise ValueError("expected at most 32 allowlisted projects")
+    checked = _timestamp(as_of) if as_of is not None else datetime.now(timezone.utc)
+    root = root.resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError("required portfolio root is not a directory")
+    if output.is_symlink() or output.resolve() == allowlist.resolve():
+        raise ValueError("output must be a separate, regular export")
+    if output.resolve().is_relative_to(root):
+        raise ValueError("portfolio output must be outside the repository inventory root")
+    previous_ids = set()
+    if output.exists():
+        previous, _ = read_json(output)
+        if (
+            not isinstance(previous, dict) or previous.get("kind") != "curated-portfolio"
+            or previous.get("schemaVersion") != "1.0" or not isinstance(previous.get("entries"), list)
+        ):
+            raise ValueError("refusing to replace an unrecognized portfolio output")
+        for row in previous["entries"]:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                raise ValueError("previous portfolio output contains invalid entries")
+            previous_ids.add(row["id"])
+    slug = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?")
+    selected = {}
+    paths = set()
+    for entry in projects:
+        if not isinstance(entry, dict) or set(entry) != {"id", "path", "owner", "sourceSha", "expiresAt"}:
+            raise ValueError("invalid portfolio allowlist entry")
+        project_id = entry["id"]
+        owner = entry["owner"]
+        sha = entry["sourceSha"]
+        if any(not isinstance(value, str) or len(value) > 100 or not slug.fullmatch(value)
+               for value in (project_id, owner)):
+            raise ValueError("invalid project ID or owner")
+        if not isinstance(sha, str) or not FULL_SHA.fullmatch(sha):
+            raise ValueError("expected a full project source SHA")
+        name = relative_path(entry["path"])
+        if "/" in name:
+            raise ValueError("portfolio paths must name direct child checkouts")
+        path = root / name
+        if path.is_symlink() or path.resolve().parent != root:
+            raise ValueError("portfolio selection escapes its root")
+        if project_id in selected or path in paths:
+            raise ValueError("duplicate project ID or repository path")
+        paths.add(path)
+        selected[project_id] = (path, owner, sha, _timestamp(entry["expiresAt"]))
+    status = {}
+    entries = []
+    for project_id, (path, owner, sha, expires) in sorted(selected.items()):
+        if checked >= expires:
+            status[project_id] = "stale"
+            continue
+        if not path.is_dir():
+            status[project_id] = "missing"
+            continue
+        try:
+            require_root(path)
+            require_commit(path, sha)
+            head = git_bytes(path, "rev-parse", "--verify", "HEAD", limit=128).decode("ascii").strip()
+            if head != sha:
+                status[project_id] = "stale"
+                continue
+            files = commit_files(path, sha)
+            committed = _timestamp(git_bytes(
+                path, "show", "--no-patch", "--no-show-signature", "--no-notes", "--format=%cI", sha, "--", limit=256,
+            ).decode("ascii").strip())
+        except SourceError:
+            status[project_id] = "unavailable"
+            continue
+        language, signals = _commit_signals(files, committed, checked)
+        status[project_id] = "fresh"
+        entries.append({
+            "id": project_id, "owner": owner, "sourceSha": sha, "expiresAt": expires.isoformat(),
+            "language": language, "score": sum(SCORE_WEIGHT for present in signals.values() if present),
+            "signals": signals,
+        })
+    export = {
+        "kind": "curated-portfolio", "schemaVersion": "1.0", "checkedAt": checked.isoformat(),
+        "allowlistSha256": config_digest, "entries": entries,
+    }
+    _atomic_json(output, export)
+    return {
+        "status": status, "removed": sorted(previous_ids - {entry["id"] for entry in entries}),
+        "published": len(entries), "outputSha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+    }

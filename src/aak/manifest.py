@@ -47,13 +47,18 @@ def load_manifest(repo_root: Path) -> ProjectManifest:
     if not manifest_path.is_file():
         raise ManifestError(f"missing repository manifest: {manifest_path}")
 
-    with open(manifest_path, encoding="utf-8") as f:
-        raw = yaml.safe_load(f) or {}
+    return parse_manifest(repo_root, manifest_path.read_text(encoding="utf-8"))
 
+
+def parse_manifest(repo_root: Path, text: str) -> ProjectManifest:
+    """Validate either the worktree manifest or a versioned manifest blob."""
     try:
+        raw = yaml.safe_load(text) or {}
         validate(instance=raw, schema=_schema())
-    except ValidationError as e:
-        raise ManifestError(f"manifest schema validation failed: {e.message}") from e
+    except yaml.YAMLError as exc:
+        raise ManifestError("manifest YAML is invalid") from exc
+    except ValidationError as exc:
+        raise ManifestError(f"manifest schema validation failed: {exc.message}") from exc
 
     return ProjectManifest(
         schema_version=raw["schemaVersion"],
