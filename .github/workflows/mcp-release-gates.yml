@@ -3,7 +3,7 @@ name: MCP release gates
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, test]
   workflow_dispatch:
     inputs:
       canary_failure:
