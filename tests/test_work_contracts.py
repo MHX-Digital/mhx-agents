@@ -254,6 +254,25 @@ class WorkflowContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "challenges.*maxItems"):
             self.verify()
 
+    def test_same_tree_observation_carries_source_review_to_the_exact_stage(self):
+        witness = {REPO: {STAGING: HEAD}}
+        with self.assertRaisesRegex(ContractError, "exact source and observed staging merge"):
+            self.verify(self.evidence(same_tree_staging_reviews=witness))
+        self.enter_second_stage()
+        self.bundle["challenges"].pop()
+        with self.assertRaisesRegex(ContractError, "out of date for a candidate head"):
+            self.verify()
+        readiness = self.verify(self.evidence(same_tree_staging_reviews=witness))
+        self.assertEqual(readiness.pending[0].head_sha, STAGING)
+        for bad_witness in ({REPO: {STAGING: TEST_BASE}}, {REPO: {DELIVERED: HEAD}},
+                            {"example/other": {STAGING: HEAD}}):
+            with self.subTest(witness=bad_witness):
+                with self.assertRaisesRegex(ContractError, "exact source and observed staging merge"):
+                    self.verify(self.evidence(same_tree_staging_reviews=bad_witness))
+        self.completion["checks"].pop()
+        with self.assertRaisesRegex(ContractError, f"lacks an unambiguous pass at {STAGING}"):
+            self.verify(self.evidence(same_tree_staging_reviews=witness))
+
     def test_attested_diff_checks_both_sides_of_renames_and_copies(self):
         observation = self.completion["committed_scopes"][0]
         for kind in ("rename", "copy"):

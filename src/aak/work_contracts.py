@@ -62,6 +62,9 @@ class TrustedEvidence:
     revisions, changed_repos comes from scoped repository inspection, target_bases
     identifies pending destination refs freshly read by the caller, and
     delivered_heads identifies reread target refs after integration.
+    same_tree_staging_reviews contains host-observed full tree equality from
+    each reconciled staging SHA to its originally reviewed source SHA. It is
+    independent of workflow bundle claims and never substitutes for stage QA.
     """
 
     task_id: str
@@ -70,6 +73,7 @@ class TrustedEvidence:
     changed_repos: frozenset[str] = field(default_factory=frozenset)
     delivered_heads: Mapping[str, str] = field(default_factory=dict)
     target_bases: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    same_tree_staging_reviews: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -326,7 +330,8 @@ def _verify_progress(progress, intake, scopes):
     return states[-1], previous_budget, latest, owned
 
 
-def _verify_challenges(challenges, plan, intake, scopes, repo_roots, review_heads=None):
+def _verify_challenges(challenges, plan, intake, scopes, repo_roots, review_heads=None,
+                       stage_review_sources=None):
     objections = {}
     last = None
     owners = {intake["executor"]}
@@ -372,7 +377,8 @@ def _verify_challenges(challenges, plan, intake, scopes, repo_roots, review_head
             _reject("Completion requires an accepted independent challenge")
         if last["plan_sha256"] != record_digest(plan):
             _reject("Challenge evidence is out of date for the current plan digest")
-        if last["candidate_heads"] != review_heads:
+        if any(last["candidate_heads"][repo] not in (head, (stage_review_sources or {}).get(repo))
+               for repo, head in review_heads.items()):
             _reject("Challenge evidence is out of date for a candidate head")
 
 
@@ -478,6 +484,7 @@ def _verify_delivery_chain(completion, scopes, intake, trusted):
     integrations = _index(completion["integrations"], "id", "integration")
     required_subjects = set()
     review_heads = {}
+    staging_heads = {}
     pending = []
     for repo, delivery in deliveries.items():
         head = delivery["head_sha"]
@@ -511,6 +518,8 @@ def _verify_delivery_chain(completion, scopes, intake, trusted):
                 _reject("Changed repository has an empty initial committed diff")
             review_heads[repo] = head
             head = receipt["merge_sha"]
+            if ref == stages[0] and len(stages) == 2:
+                staging_heads[repo] = head
             required_subjects.add((repo, head))
         if completed:
             if next_candidate or trusted.delivered_heads.get(repo) != head:
@@ -536,11 +545,19 @@ def _verify_delivery_chain(completion, scopes, intake, trusted):
         _reject("Committed scope observation is unrelated to an integration stage")
     if not completed and not pending:
         _reject("Readiness requires a pending integration")
-    return required_subjects, review_heads, tuple(pending)
+    stage_review_sources = {}
+    for repo, witness in trusted.same_tree_staging_reviews.items():
+        staging = staging_heads.get(repo)
+        source = trusted.candidate_heads.get(repo)
+        if (staging is None or staging == source or review_heads.get(repo) != staging
+                or witness != {staging: source}):
+            _reject("Review tree equality does not bind the exact source and observed staging merge")
+        stage_review_sources[repo] = source
+    return required_subjects, review_heads, stage_review_sources, tuple(pending)
 
 
 def _verify_completion(completion, scopes, intake, criteria, required_checks, trusted, repo_roots):
-    required_subjects, review_heads, pending = _verify_delivery_chain(
+    required_subjects, review_heads, stage_review_sources, pending = _verify_delivery_chain(
         completion, scopes, intake, trusted
     )
 
@@ -567,7 +584,7 @@ def _verify_completion(completion, scopes, intake, criteria, required_checks, tr
             conclusions = by_check.get((repo, sha, kind, name), set())
             if conclusions != {"pass"}:
                 _reject(f"Required {kind} check {name} lacks an unambiguous pass at {sha}")
-    return by_result, review_heads, pending
+    return by_result, review_heads, stage_review_sources, pending
 
 
 def verify_workflow(
@@ -629,10 +646,11 @@ def verify_workflow(
         and item["status"] == "active" and item.get("lease_ref") and item.get("receipt_ref")
     ) for item in resources_owned):
         _reject("Completion requires closure for every task-owned disposable resource")
-    results, review_heads, pending = _verify_completion(
+    results, review_heads, stage_review_sources, pending = _verify_completion(
         completion, scopes, intake, criteria, required_checks, trusted, repo_roots
     )
-    _verify_challenges(bundle["challenges"], plan, intake, scopes, repo_roots, review_heads)
+    _verify_challenges(bundle["challenges"], plan, intake, scopes, repo_roots, review_heads,
+                       stage_review_sources)
     return VerificationResult(
         state, mode, tuple(sorted(observed)),
         tuple(results["pass"]), tuple(results["fail"]), tuple(results["skip"]), pending,
