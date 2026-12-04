@@ -41,3 +41,11 @@ def test_release_workflow_does_not_persist_credentials_or_enable_cache():
     assert content.count('cache: ""') == 2
     assert "pull_request_target" not in content
     assert "${{ secrets." not in content
+
+
+def test_permanent_test_and_main_branches_run_the_same_gates():
+    import yaml
+    workflow = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
+    assert set(workflow["on"]["push"]["branches"]) == {"main", "test"}
+    assert "pull_request" in workflow["on"]
+    assert workflow["jobs"]["test"]["strategy"]["matrix"]["python"] == ["3.10", "3.12"]
