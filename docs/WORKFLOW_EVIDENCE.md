@@ -31,6 +31,16 @@ These source-change capabilities do not authorize deleting runtime resources.
 Independent reviews bind the current plan digest, candidates and implementation
 ownership. Two review rounds are allowed for the task, including both integration
 stages. A third required review blocks rather than resetting the counter.
+
+An authenticated host may reconcile a staging merge with a distinct commit ID
+and the same full Git tree as the reviewed source. For that case,
+`TrustedEvidence.same_tree_staging_reviews` can bind the observed staging SHA to
+the reviewed source SHA within the same repository. The verifier accepts the
+binding only for the exact first merged result used as the next stage's head.
+The host must independently verify the earlier gate, merge identity and tree
+equality. A workflow bundle cannot supply this observation. The same-tree
+binding preserves the recorded source review and still requires QA for each
+actual stage SHA. Omitting the observation keeps the exact-head review rule.
 Confirmed effects and closed owned resources need corroborating observations.
 Before integration, task-owned QA resources must be closed. An independently observed Git
 resource with explicit `kind` (`branch`, `worktree`, `pr`), an active status,
