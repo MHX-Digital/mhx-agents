@@ -39,6 +39,21 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: ""
+      - name: Record exact candidate checkout
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        env:
+          RECEIPT_CHECK: Python ${{ matrix.python }}
+        run: >-
+          python -I scripts/ci/write_candidate_receipt.py --repo "$GITHUB_WORKSPACE"
+          --check-name "$RECEIPT_CHECK" --output "$RUNNER_TEMP/candidate.json"
+      - name: Upload exact candidate receipt
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: candidate-${{ github.run_attempt }}-python-${{ matrix.python }}
+          path: ${{ runner.temp }}/candidate.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Install pinned CI environment
         run: |
           python -m pip install --disable-pip-version-check --requirement requirements-ci.txt
@@ -87,6 +102,13 @@ jobs:
       - name: Deliberate failure canary (manual opt-in only)
         if: github.event_name == 'workflow_dispatch' && inputs.canary_failure
         run: python scripts/ci/failure_canary.py
+      - name: Recheck exact candidate after QA
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        env:
+          RECEIPT_CHECK: Python ${{ matrix.python }}
+        run: >-
+          python -I scripts/ci/write_candidate_receipt.py --repo "$GITHUB_WORKSPACE"
+          --check-name "$RECEIPT_CHECK" --verify "$RUNNER_TEMP/candidate.json"
       - name: Upload sanitized test report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
