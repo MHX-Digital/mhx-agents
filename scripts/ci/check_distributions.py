@@ -82,6 +82,7 @@ def check(wheelhouse):
             probe = ('import json, aak; from aak.schema_resources import SCHEMA_NAMES, load_schema; '
                      'from aak.lease import LeaseStore; '
                      'from aak.qa_resources import reconcile; '
+                     'from aak.release_manifest import build_manifest; '
                      'from aak.paths import KIT_ROOT; '
                      'assert all(load_schema(n)["type"]=="object" for n in SCHEMA_NAMES); '
                      'print(json.dumps({"schemas":len(SCHEMA_NAMES),"package_root":KIT_ROOT.name}))')
