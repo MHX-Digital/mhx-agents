@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-architecture-kit"
-version = "1.0.0+phase1"
+version = "1.1.0rc1"
 description = "Deterministic repository guardrails and read-only architecture context for AI coding agents"
 readme = "README.md"
 requires-python = ">=3.10"
