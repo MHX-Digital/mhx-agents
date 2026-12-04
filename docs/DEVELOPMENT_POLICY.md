@@ -55,6 +55,18 @@ hook file does not prove it is loaded. Verify real allow/deny tool receipts.
 Do not allow the client to rewrite its hook or launcher. An agent must not create
 or re-pin its own policy. A policy edit is a separate operator action.
 
+For Claude's default permission mode, a successful hook exit alone is neutral:
+the client can still request approval. An operator may explicitly add
+`--claude-approve-edits` to the trusted **PreToolUse** command. With both policy
+arguments valid, this emits native `permissionDecision: allow` only for native
+`Edit` or `Write` with one absolute, policy-checked `file_path`. It never approves
+shell, notebook or unknown tools. Without the extra flag, existing hook behavior
+is unchanged; strict mode cannot use it. Explicit native deny/ask rules and the
+client/OS sandbox remain separate boundaries. Do not combine it with unreviewed
+hooks that rewrite tool input. On a Claude version supporting `onFailure:
+"block"`, configure that field on the command hook so launch failure or timeout
+also blocks the action, and test that behavior on the installed version.
+
 5. Add a **single** fail-fast check before the native client launch, using the
    same pinned arguments on every normal opening:
 
