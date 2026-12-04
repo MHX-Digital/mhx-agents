@@ -215,3 +215,11 @@ git diff --check
 See [open issues](https://github.com/MHX-Digital/mhx-agents/issues) for ongoing
 work. Review the source, configuration, and evidence before enabling the kit in
 another project.
+
+### Optional standing development policy
+
+Operators can configure [standing development access](docs/DEVELOPMENT_POLICY.md)
+once per repository/worktree/client profile, while retaining separate release
+controls. Existing consumers keep strict task-decision mode by default. This is
+an opt-in candidate: validate native hooks and external sandbox/credential
+boundaries in a disposable environment before migrating an installed profile.

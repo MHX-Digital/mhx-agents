@@ -4,17 +4,11 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from . import decision as decision_mod
-from . import doctor as doctor_mod
-from . import guard as guard_mod
-from . import hooks as hooks_mod
-from . import orchestrate as orchestrate_mod
-from . import override as override_mod
-from .manifest import ManifestError, load_manifest
 from .paths import find_repo_root
 
 
 def cmd_doctor(args) -> int:
+    from . import doctor as doctor_mod
     print(doctor_mod.run())
     return 0
 
@@ -29,6 +23,13 @@ def cmd_guard_pretool(args) -> int:
     cwd = Path(payload.get("cwd", ".")).resolve() if payload.get("cwd") else Path.cwd()
 
     try:
+        if args.policy_file is not None or args.policy_sha256 is not None:
+            from .development import evaluate
+            allowed, reason = evaluate(args.client, payload, cwd, args.policy_file, args.policy_sha256)
+            if not allowed:
+                print(reason + "; stop and ask the operator to repair the external binding or review the denied operation.", file=sys.stderr)
+            return 0 if allowed else 2
+        from . import guard as guard_mod
         result = guard_mod.evaluate(args.client, payload, cwd)
     except Exception as e:  # fail-closed on any internal error, per section 5.6
         print(f"fail-closed: internal guard error: {e}", file=sys.stderr)
@@ -41,6 +42,7 @@ def cmd_guard_pretool(args) -> int:
 
 
 def cmd_guard_posttool(args) -> int:
+    from . import guard as guard_mod
     try:
         payload = json.load(sys.stdin)
     except json.JSONDecodeError as e:
@@ -50,6 +52,18 @@ def cmd_guard_posttool(args) -> int:
     cwd = Path(payload.get("cwd", ".")).resolve() if payload.get("cwd") else Path.cwd()
 
     try:
+        if args.policy_file is not None or args.policy_sha256 is not None:
+            from .development import evaluate, check_paths, load, PolicyError
+            from .guard import diff_paths
+            allowed, reason = evaluate(args.client, payload, cwd, args.policy_file, args.policy_sha256)
+            if allowed:
+                policy, root, _ = load(cwd, args.client, args.policy_file, args.policy_sha256)
+                changed = diff_paths(root, staged=False)
+                if changed:
+                    check_paths(policy, root, changed)
+            if not allowed:
+                print(reason, file=sys.stderr)
+            return 0 if allowed else 2
         result = guard_mod.evaluate_posttool(args.client, payload, cwd)
     except Exception as e:
         print(f"fail-closed: internal guard error: {e}", file=sys.stderr)
@@ -62,7 +76,16 @@ def cmd_guard_posttool(args) -> int:
 
 
 def cmd_guard_precommit(args) -> int:
+    from . import guard as guard_mod
     try:
+        if args.policy_file is not None or args.policy_sha256 is not None:
+            from .development import check_paths, load
+            from .guard import diff_paths
+            policy, root, _ = load(Path.cwd(), args.client, args.policy_file, args.policy_sha256)
+            paths = diff_paths(root, staged=True)
+            if paths:
+                check_paths(policy, root, paths)
+            return 0
         result = guard_mod.evaluate_precommit(Path.cwd())
     except Exception as e:
         print(f"fail-closed: internal guard error: {e}", file=sys.stderr)
@@ -75,6 +98,8 @@ def cmd_guard_precommit(args) -> int:
 
 
 def cmd_override_create(args) -> int:
+    from . import override as override_mod
+    from .manifest import ManifestError, load_manifest
     repo_root = find_repo_root(Path.cwd())
     if repo_root is None:
         print("error: not inside an agent-architecture-managed repository", file=sys.stderr)
@@ -99,6 +124,8 @@ def cmd_override_create(args) -> int:
 
 
 def cmd_task_start(args) -> int:
+    from . import decision as decision_mod
+    from .manifest import ManifestError, load_manifest
     repo_root = find_repo_root(Path.cwd())
     if repo_root is None:
         print("error: not inside an agent-architecture-managed repository", file=sys.stderr)
@@ -123,6 +150,8 @@ def cmd_task_start(args) -> int:
 
 
 def cmd_task_status(args) -> int:
+    from . import decision as decision_mod
+    from .manifest import ManifestError, load_manifest
     repo_root = find_repo_root(Path.cwd())
     if repo_root is None:
         print("error: not inside an agent-architecture-managed repository", file=sys.stderr)
@@ -145,6 +174,7 @@ def cmd_task_status(args) -> int:
 
 
 def cmd_orchestrate(args) -> int:
+    from . import orchestrate as orchestrate_mod
     repo_root = Path(args.repo).resolve() if args.repo else Path.cwd()
     try:
         result = orchestrate_mod.run(
@@ -182,13 +212,18 @@ def _hook_cwd(payload: dict) -> Path:
 
 
 def cmd_hook_session_start(args) -> int:
+    from . import hooks as hooks_mod
     # Advisory only: any error here must never block a session from starting.
     try:
         payload = json.load(sys.stdin)
     except json.JSONDecodeError:
         payload = {}
     try:
-        context = hooks_mod.session_start_context(_hook_cwd(payload))
+        if args.policy_file is not None or args.policy_sha256 is not None:
+            from .development import diagnostic
+            context = json.dumps(diagnostic(args.client, _hook_cwd(payload), args.policy_file, args.policy_sha256), sort_keys=True)
+        else:
+            context = hooks_mod.session_start_context(_hook_cwd(payload))
     except Exception:
         return 0
     if context:
@@ -197,6 +232,7 @@ def cmd_hook_session_start(args) -> int:
 
 
 def cmd_hook_prompt_submit(args) -> int:
+    from . import hooks as hooks_mod
     # Advisory only: any error here must never block the user's prompt.
     try:
         payload = json.load(sys.stdin)
@@ -212,6 +248,7 @@ def cmd_hook_prompt_submit(args) -> int:
 
 
 def cmd_hook_stop(args) -> int:
+    from . import hooks as hooks_mod
     # Advisory only: any error here must never block a session from ending.
     try:
         payload = json.load(sys.stdin)
@@ -227,6 +264,7 @@ def cmd_hook_stop(args) -> int:
 
 
 def cmd_scan_run(args) -> int:
+    from .manifest import ManifestError, load_manifest
     # imported lazily, same rationale as cmd_mcp_serve: keeps `guard pretool`'s
     # hot path (runs on every tool call) from paying import cost for adapters
     # it never uses.
@@ -285,7 +323,9 @@ def cmd_verify(args) -> int:
     from .verify import run_verify
 
     repo_root = Path(args.repo_root).resolve() if args.repo_root else Path.cwd()
-    checks, exit_code = run_verify(repo_root, language=args.language, staged=args.staged)
+    checks, exit_code = run_verify(repo_root, language=args.language, staged=args.staged,
+        base=args.base, head=args.head, client=args.client,
+        policy_file=args.policy_file, policy_sha256=args.policy_sha256)
 
     for check in checks:
         status = "OK" if check.passed else "FAIL"
@@ -295,6 +335,7 @@ def cmd_verify(args) -> int:
 
 
 def cmd_mcp_serve(args) -> int:
+    from .manifest import ManifestError, load_manifest
     # imported lazily: the mcp SDK is a heavy dependency (starlette/uvicorn/etc)
     # that every other subcommand (esp. `guard pretool`, run on every tool call
     # by the PreToolUse hook) would otherwise pay import cost for on every run.
@@ -309,6 +350,39 @@ def cmd_mcp_serve(args) -> int:
     return 0
 
 
+def _policy_flags(parser):
+    parser.add_argument("--policy-file", default=None, help="operator-owned external development policy")
+    parser.add_argument("--policy-sha256", default=None, help="digest pinned in trusted client configuration")
+
+
+def cmd_policy_diagnose(args):
+    if args.policy_file is not None or args.policy_sha256 is not None:
+        from .development import diagnostic
+        report = diagnostic(args.client, Path.cwd(), args.policy_file, args.policy_sha256)
+    else:
+        from .paths import state_root
+        from .decision import current_branch, load_decision, validate_decision, DecisionError
+        from .manifest import load_manifest, ManifestError
+        root = find_repo_root(Path.cwd())
+        report = {"mode": "strict", "client": args.client, "resolvedClone": str(root) if root else None,
+                  "branch": None, "policySource": None,
+                  "stateSource": str(state_root()), "allowed": False,
+                  "reason": "no active strict decision for protected writes",
+                  "nextStep": "Ask the operator to create or repair the strict decision, then reopen once."}
+        try:
+            report['branch'] = current_branch(root) if root else None
+            active = load_decision(load_manifest(root).repo_id) if root else None
+            if active:
+                valid, reason = validate_decision(active, root)
+                report.update(allowed=valid, reason="strict decision: " + reason)
+                if valid:
+                    report['nextStep'] = None
+        except (ValueError, OSError, ManifestError, DecisionError) as exc:
+            report['reason'] = "strict state unavailable: " + str(exc)
+    print(json.dumps(report, sort_keys=True))
+    return 0 if report['allowed'] else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="aak", description="Agent Architecture Kit")
     parser.add_argument("--version", action="version", version=__version__)
@@ -320,11 +394,15 @@ def build_parser() -> argparse.ArgumentParser:
     guard_sub = guard.add_subparsers(dest="guard_command", required=True)
     pretool = guard_sub.add_parser("pretool", help="evaluate a PreToolUse hook payload from stdin")
     pretool.add_argument("--client", required=True, choices=["claude", "codex"])
+    _policy_flags(pretool)
     pretool.set_defaults(func=cmd_guard_pretool)
     posttool = guard_sub.add_parser("posttool", help="evaluate a PostToolUse hook payload from stdin (scope-drift check)")
     posttool.add_argument("--client", required=True, choices=["claude", "codex"])
+    _policy_flags(posttool)
     posttool.set_defaults(func=cmd_guard_posttool)
     precommit = guard_sub.add_parser("precommit", help="check staged files before a git commit")
+    precommit.add_argument("--client", choices=["codex", "claude"], default="codex")
+    _policy_flags(precommit)
     precommit.set_defaults(func=cmd_guard_precommit)
 
     override = sub.add_parser("override", help="protected override commands (run outside any agent session)")
@@ -395,10 +473,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     hook = sub.add_parser("hook", help="advisory (non-blocking) hook commands - never deny, only inform")
     hook_sub = hook.add_subparsers(dest="hook_command", required=True)
-    hook_sub.add_parser(
-        "session-start",
-        help="SessionStart advisory context: repo tier + active task decision status",
-    ).set_defaults(func=cmd_hook_session_start)
+    session_start = hook_sub.add_parser("session-start", help="one-shot mode/state/denial diagnostic")
+    session_start.add_argument("--client", choices=["codex", "claude"], default="codex")
+    _policy_flags(session_start)
+    session_start.set_defaults(func=cmd_hook_session_start)
     hook_sub.add_parser(
         "prompt-submit",
         help="UserPromptSubmit advisory context: protected-domain/known-incident keyword match",
@@ -416,7 +494,18 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--language", default=None, choices=["typescript", "python", "rust", "solidity", "dart"],
                          help="run the architecture-drift check for this language (omit to skip it)")
     verify.add_argument("--staged", action="store_true", help="also run the scope-verification check against staged files")
+    verify.add_argument("--base", help="explicit PR base commit/ref (requires --head)")
+    verify.add_argument("--head", help="explicit PR head commit/ref (requires --base)")
+    verify.add_argument("--client", choices=["codex", "claude"], default="codex")
+    _policy_flags(verify)
     verify.set_defaults(func=cmd_verify)
+
+    policy = sub.add_parser("policy", help="inspect operator policy; never creates authority")
+    policy_sub = policy.add_subparsers(dest="policy_command", required=True)
+    diagnose = policy_sub.add_parser("diagnose", help="one-shot effective mode and denial reason")
+    diagnose.add_argument("--client", required=True, choices=["codex", "claude"])
+    _policy_flags(diagnose)
+    diagnose.set_defaults(func=cmd_policy_diagnose)
 
     return parser
 

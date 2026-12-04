@@ -27,7 +27,7 @@ from pathlib import Path
 
 import jsonschema
 
-from .guard import evaluate_precommit
+from .guard import evaluate_precommit, evaluate_diff
 from .manifest import ManifestError, ProjectManifest, load_manifest
 from .schema_resources import load_schema
 
@@ -87,7 +87,8 @@ def _check_scope(cwd: Path) -> VerifyCheck:
     return VerifyCheck("scope-verification", result.allowed, result.reason)
 
 
-def run_verify(repo_root: Path, language: str | None, staged: bool) -> tuple[list[VerifyCheck], int]:
+def run_verify(repo_root: Path, language: str | None, staged: bool, *,
+               base=None, head=None, client="codex", policy_file=None, policy_sha256=None) -> tuple[list[VerifyCheck], int]:
     checks: list[VerifyCheck] = []
 
     try:
@@ -104,8 +105,26 @@ def run_verify(repo_root: Path, language: str | None, staged: bool) -> tuple[lis
     else:
         checks.append(VerifyCheck("architecture-drift", True, "skipped: no --language given"))
 
-    if staged:
-        checks.append(_check_scope(repo_root))
+    if base is not None or head is not None:
+        result = evaluate_diff(repo_root, base, head, client, policy_file, policy_sha256)
+        if staged:
+            result.allowed = False
+            result.reason = "--staged cannot be combined with --base/--head"
+        checks.append(VerifyCheck("scope-verification", result.allowed, result.reason))
+    elif staged:
+        if policy_file is not None or policy_sha256 is not None:
+            from .development import load, check_paths
+            from .guard import diff_paths
+            try:
+                policy, root, _ = load(repo_root, client, policy_file, policy_sha256)
+                changed = diff_paths(root, staged=True)
+                if changed:
+                    check_paths(policy, root, changed)
+                checks.append(VerifyCheck("scope-verification", True, f"{len(changed)} staged paths clear under standing policy"))
+            except (ValueError, OSError) as exc:
+                checks.append(VerifyCheck("scope-verification", False, str(exc)))
+        else:
+            checks.append(_check_scope(repo_root))
     else:
         checks.append(VerifyCheck("scope-verification", True, "skipped: --staged not passed"))
 
