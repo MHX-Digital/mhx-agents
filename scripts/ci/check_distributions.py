@@ -75,6 +75,10 @@ def check(wheelhouse):
             run(["git", "-c", "user.name=Fictional example", "-c", "user.email=fixture@example.invalid",
                  "commit", "-m", "Synthetic package fixture"], demo, env)
             version = run([python, "-I", "-m", "aak", "--version"], work, env).strip()
+            metadata_version = run([python, "-I", "-c",
+                "import importlib.metadata; print(importlib.metadata.version(\"agent-architecture-kit\"))"], work, env).strip()
+            declared_version = (root / "VERSION").read_text().strip()
+            assert version == metadata_version == declared_version, "installed CLI/distribution/source versions differ"
             run([python, "-I", "-m", "aak", "scan", "run", "--repo-root", demo, "--language", "python"], work, env)
             run([python, "-I", "-m", "aak", "verify", "--repo-root", demo, "--language", "python"], work, env)
             doc = json.loads((demo / "docs/architecture/ARCHITECTURE_MAP.json").read_text())
