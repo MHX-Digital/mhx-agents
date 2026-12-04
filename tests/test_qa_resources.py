@@ -279,16 +279,86 @@ def test_cap_and_path_boundaries(tmp_path):
         _remove_fixture_process(proc, state, "first")
 
 
-def _running(state, task):
+def _running(state, task, worker):
     run_dir = _run_dir(state, task)
+    if worker.poll() is not None or (run_dir is not None and (run_dir / "receipt.json").exists()):
+        if run_dir is not None and (run_dir / "receipt.json").exists():
+            lease = qa._read(run_dir, "lease.json")
+            receipt = qa._read_receipt(run_dir, lease)
+            output = ""
+            try:
+                with (run_dir / "output.log").open("rb") as log:
+                    output = log.read(2048).decode(errors="replace")
+            except FileNotFoundError:
+                pass
+            pytest.fail(f"fixture {task} exited before readiness: {receipt['outcome']}, "
+                        f"{receipt['stop_reason']}, job exit {receipt['job_exit_code']}, "
+                        f"cleanup {receipt['cleanup']}, output {output!r}")
+        stdout, stderr = worker.communicate(timeout=WAIT)
+        pytest.fail(f"fixture {task} exited before recording a receipt: exit {worker.returncode}, "
+                    f"stdout {stdout[-500:]!r}, stderr {stderr[-500:]!r}")
     if run_dir is None:
         return None
-    lease = json.loads((run_dir / "lease.json").read_text())
+    lease = qa._read(run_dir, "lease.json")
     identity = lease.get("container_id") or lease.get("compose_resources", {}).get("container", {}).get("id")
-    if identity and qa._inspect_container(identity)["State"]["Running"]:
-        return run_dir, identity
+    if not identity:
+        return None
+    if not qa._CONTAINER.fullmatch(identity):
+        pytest.fail("invalid container identity in fixture lease")
+    running = qa._docker("container", "ls", "--no-trunc", "--filter", f"id={identity}",
+                         "--filter", "status=running", "--format", "{{.ID}}").splitlines()
+    # Exact inventory makes a missing/stopped container distinguishable from a
+    # failed daemon query. A terminal fixture will fail with its own reason.
+    if not running:
+        return None
+    assert running == [identity]
+    try:
+        with (run_dir / "output.log").open("rb") as log:
+            if b"fixture ready\n" in log.read(2048):
+                return run_dir, identity
+    except FileNotFoundError:
+        pass
     return None
 
+
+def test_container_readiness_distinguishes_running_missing_and_docker_error(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    run_dir = state / ("aak-qa-" + "1" * 32)
+    run_dir.mkdir(parents=True)
+    identity = "a" * 64
+    qa._persist(run_dir, "lease.json", {"task_id": "fixture", "container_id": identity})
+    (run_dir / "output.log").write_text("fixture ready\n")
+    worker = Mock()
+    worker.poll.return_value = None
+    engine = Mock(side_effect=["", qa.ResourceError("local Docker socket access denied"), identity])
+    monkeypatch.setattr(qa, "_docker", engine)
+    monkeypatch.setattr(qa, "_inspect_container", Mock(side_effect=qa.ResourceError(
+        "local Docker container response was unsuccessful",
+    )))
+
+    assert _running(state, "fixture", worker) is None
+    with pytest.raises(qa.ResourceError, match="socket access denied"):
+        _running(state, "fixture", worker)
+    assert _running(state, "fixture", worker) == (run_dir, identity)
+    assert engine.call_count == 3
+
+
+def test_container_readiness_reports_terminal_worker_reason(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    run_dir = state / ("aak-qa-" + "1" * 32)
+    run_dir.mkdir(parents=True)
+    qa._persist(run_dir, "lease.json", {"task_id": "fixture"})
+    (run_dir / "receipt.json").write_text("{}")
+    (run_dir / "output.log").write_text("fixture synthetic start failed")
+    worker = Mock()
+    worker.poll.return_value = None
+    monkeypatch.setattr(qa, "_read_receipt", lambda *_: {
+        "outcome": "runner_error", "stop_reason": "fixture failure", "job_exit_code": 127,
+        "cleanup": "closed",
+    })
+
+    with pytest.raises(pytest.fail.Exception, match="fixture failure.*synthetic start failed"):
+        _running(state, "fixture", worker)
 
 def test_real_docker_exit_timeout_cancel_owner_loss_preserve_control(tmp_path):
     image = os.environ.get("AAK_QA_TEST_IMAGE")
@@ -299,7 +369,7 @@ def test_real_docker_exit_timeout_cancel_owner_loss_preserve_control(tmp_path):
     before = set(qa._docker("container", "ls", "--all", "--no-trunc", "--format", "{{.ID}}").splitlines())
     foreign = _spawn(foreign_state, "control", command, image=image, timeout=90)
     try:
-        _, control_id = _until(lambda: _running(foreign_state, "control"))
+        _, control_id = _until(lambda: _running(foreign_state, "control", foreign))
         for exit_code, outcome in [(0, "passed"), (7, "failed")]:
             receipt = qa.run(state, f"exit-{exit_code}", ["/bin/sh", "-c", f"echo recorded; exit {exit_code}"],
                              timeout=8, image=image)
@@ -313,7 +383,7 @@ def test_real_docker_exit_timeout_cancel_owner_loss_preserve_control(tmp_path):
             task = "docker-signal-" + str(signum)
             proc = _spawn(state, task, command, image=image)
             try:
-                directory, identity = _until(lambda: _running(state, task))
+                directory, identity = _until(lambda: _running(state, task, proc))
                 proc.send_signal(signum)
                 if signum == signal.SIGKILL:
                     proc.communicate(timeout=WAIT)
@@ -540,7 +610,7 @@ def test_real_docker_compose_lifecycle_preserves_control_project(tmp_path):
     baseline = inventory()
     foreign = _spawn(foreign_state, "compose-control", sleeping, image=image, compose=True, timeout=120)
     try:
-        directory, control_id = _until(lambda: _running(foreign_state, "compose-control"))
+        directory, control_id = _until(lambda: _running(foreign_state, "compose-control", foreign))
         control = qa._read(directory, "lease.json")
         assert current(control) == control["compose_resources"]
         for code, outcome in ((0, "passed"), (7, "failed")):
@@ -554,7 +624,7 @@ def test_real_docker_compose_lifecycle_preserves_control_project(tmp_path):
             task = "compose-" + outcome
             proc = _spawn(state, task, sleeping, image=image, compose=True, timeout=40)
             try:
-                directory, _ = _until(lambda: _running(state, task))
+                directory, _ = _until(lambda: _running(state, task, proc))
                 proc.send_signal(signum)
                 if signum == signal.SIGKILL:
                     proc.communicate(timeout=WAIT)
