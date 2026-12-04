@@ -9,10 +9,8 @@ shared authenticated service is a post-VPS concern (section 7.2, "after the
 new VPS, when remote acceleration is enabled") and is intentionally not
 implemented here.
 
-Known gap: `find_similar` and `get_impact_graph` (section 7.1) are not
-implemented. Both need import/dependency-edge extraction that the scanner
-(`aak.scan.core`) does not currently produce -- adding them requires scanner
-work first, not just a new MCP tool.
+Use the local `aak scan impact` command for bounded SQL/Python dependency impact.
+The MCP tool surface remains unchanged.
 """
 from __future__ import annotations
 import json
@@ -24,6 +22,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
+from .duplication import duplication_candidates, read_json, validate_policy
 from .manifest import load_manifest, ManifestError, ProjectManifest
 from .security import SecurityBoundary, safe_child
 
@@ -220,12 +219,15 @@ def _freshness_error(expected_commit: str | None = None) -> dict | None:
     }
 
 
-def _read_incidents() -> list:
+def _read_duplication_policy() -> tuple[list, int]:
     manifest = _get_manifest()
-    if not manifest.incidents_path.is_file():
-        return []
-    with open(manifest.incidents_path, encoding="utf-8") as f:
-        return json.load(f)
+    incident_path = manifest.incidents_path.resolve()
+    if not incident_path.is_relative_to(manifest.repo_root.resolve()):
+        raise ValueError("incident file is outside the served repository")
+    incidents = []
+    if incident_path.is_file():
+        incidents, _ = read_json(incident_path)
+    return validate_policy(incidents, manifest.architecture.get("duplicationMinimumComponentMatches", 1))
 
 
 def _adr_dir() -> Path:
@@ -356,28 +358,14 @@ def check_duplication(
     freshness_err = _freshness_error(expectedCommit)
     if freshness_err:
         return _protected(freshness_err, correlation)
-    incidents = _read_incidents()
-    desc_lower = description.lower()
-
-    matched = None
-    for incident in incidents:
-        terms = incident.get("businessTerms", []) + incident.get("acceptedAliases", [])
-        if any(term.lower() in desc_lower for term in terms):
-            matched = incident
-            break
-
-    data = _read_map()
-    words = [w for w in desc_lower.split() if len(w) > 3]
-    candidates = []
-    if words:
-        for c in data.get("components", []):
-            haystack = (c["path"] + " " + " ".join(c.get("exports", []))).lower()
-            if any(w in haystack for w in words):
-                candidates.append(c)
-                if len(candidates) >= 10:
-                    break
-
-    return _protected({"matchedIncident": matched, "candidateComponents": candidates}, correlation)
+    try:
+        policy = _read_duplication_policy()
+    except (OSError, ValueError):
+        return _protected({
+            "error": {"code": "INCIDENT_POLICY_INVALID", "message": "incident policy is unavailable or invalid"},
+        }, correlation)
+    result = duplication_candidates(description, _read_map().get("components", []), policy)
+    return _protected(result, correlation)
 
 
 @mcp.tool()
