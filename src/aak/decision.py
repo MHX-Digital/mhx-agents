@@ -59,6 +59,7 @@ def create_decision(
         "schemaVersion": "1.0",
         "kitVersion": KIT_VERSION,
         "repoId": manifest.repo_id,
+        "worktree": str(repo_root.resolve()),
         "tier": manifest.tier,
         "issue": issue,
         "branch": current_branch(repo_root),
@@ -92,6 +93,8 @@ def load_decision(repo_id: str) -> dict | None:
 def validate_decision(decision: dict, repo_root: Path) -> tuple[bool, str]:
     """Returns (is_valid, reason). Invalid means deny, not warn (section 4.3)."""
     try:
+        if "worktree" in decision and decision["worktree"] != str(repo_root.resolve()):
+            return False, "decision worktree mismatch"
         expires_at = datetime.fromisoformat(decision["expiresAt"])
         if datetime.now(timezone.utc) > expires_at:
             return False, "task decision expired"

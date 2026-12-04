@@ -2,17 +2,17 @@ import json
 from pathlib import Path
 
 import pytest
-from jsonschema import Draft7Validator
+from jsonschema.validators import validator_for
 
 from aak.paths import KIT_ROOT
 from aak.schema_resources import SCHEMA_NAMES, load_schema, schema_file
 
 
-def test_all_seven_packaged_schemas_match_canonical_source():
-    assert len(SCHEMA_NAMES) == 7
+def test_all_packaged_schemas_match_canonical_source():
+    assert len(SCHEMA_NAMES) == 8  # seven compatible schemas plus workflow evidence
     for name in SCHEMA_NAMES:
         value = load_schema(name)
-        Draft7Validator.check_schema(value)
+        validator_for(value).check_schema(value)
         assert value == json.loads((KIT_ROOT / "schemas" / name).read_text())
         with schema_file(name) as path:
             assert path.is_file()

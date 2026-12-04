@@ -5,6 +5,7 @@ verdicts stop before execution. Operator authorization and configured client
 permissions remain separate requirements.
 """
 import json
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -121,6 +122,55 @@ def _run_claude_execute(repo_root: Path, request: str, plan: dict) -> str:
     return out if out else f"claude returned empty output; stderr: {proc.stderr.strip()[:500]}"
 
 
+def _independent_decision(repo_root: Path, manifest, executor: str, plan: dict) -> dict:
+    """Reuse external scope; planning output never creates or widens it.
+
+    This is an additional guardrail, not authentication or a client sandbox.
+    The operator must protect decision storage independently of the checkout.
+    """
+    try:
+        decision = decision_mod.load_decision(manifest.repo_id)
+        if not isinstance(decision, dict):
+            raise OrchestrateError("independent task decision required before execution")
+        valid, reason = decision_mod.validate_decision(decision, repo_root)
+        if not valid:
+            raise OrchestrateError("independent task decision invalid: " + reason)
+        if decision.get("repoId") != manifest.repo_id or decision.get("executor") != executor:
+            raise OrchestrateError("independent task decision repository/executor mismatch")
+        if decision.get("verdict") != "MANUAL_APPROVED":
+            raise OrchestrateError("independent decision provenance required; planner verdict is not authority")
+        if decision.get("worktree") != str(repo_root.resolve()):
+            raise OrchestrateError("independent task decision worktree binding required")
+        if not isinstance(decision.get("baseSha"), str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", decision["baseSha"]):
+            raise OrchestrateError("independent decision requires an immutable base SHA")
+        for field in ("allowedExistingPaths", "allowedNewPaths"):
+            approved, proposed = decision.get(field), plan.get(field)
+            if not isinstance(approved, list) or not isinstance(proposed, list):
+                raise OrchestrateError("invalid decision or plan scope")
+            for path in approved + proposed:
+                prefix = path[:-3] if isinstance(path, str) and path.endswith("/**") else path
+                if (not isinstance(path, str) or not path or "\\" in path or ":" in path
+                        or path.startswith("/") or "\x00" in path
+                        or any(ord(c) < 32 or ord(c) == 127 for c in path)
+                        or any(p.casefold() in {"", ".", "..", ".git"} for p in path.split("/"))
+                        or any(c in prefix for c in "*?[]")):
+                    raise OrchestrateError("invalid decision or plan scope path")
+                candidate = repo_root
+                for part in prefix.split("/"):
+                    candidate = candidate / part
+                    if candidate.is_symlink():
+                        raise OrchestrateError("symlink in independent decision scope")
+            for path in proposed:
+                if any(c in path for c in "*?[]"):
+                    raise OrchestrateError("proposed scope must name literal paths")
+                if not any(path == allowed or (allowed.endswith("/**") and path.startswith(allowed[:-3] + "/"))
+                           for allowed in approved):
+                    raise OrchestrateError("proposed path exceeds independent decision scope")
+        return decision
+    except (OSError, ValueError, TypeError, decision_mod.DecisionError) as exc:
+        raise OrchestrateError("independent task decision unavailable or malformed") from exc
+
+
 def run(
     repo_root: Path,
     request: str,
@@ -154,16 +204,9 @@ def run(
     if plan["verdict"] in STOP_VERDICTS:
         return {"stopped": True, "plan": plan, "decision": None, "execution_output": None}
 
-    decision = decision_mod.create_decision(
-        repo_root=repo_root,
-        manifest=manifest,
-        executor=executor,
-        allowed_existing_paths=plan["allowedExistingPaths"],
-        allowed_new_paths=plan["allowedNewPaths"],
-        issue=issue,
-        ttl_hours=ttl_hours,
-        verdict=plan["verdict"],
-    )
+    # ttl_hours/issue remain accepted for CLI compatibility; a plan cannot use
+    # them to renew, replace or mint independently established authority.
+    decision = _independent_decision(repo_root, manifest, executor, plan)
 
     execution_output = _run_claude_execute(repo_root, request, plan)
 
