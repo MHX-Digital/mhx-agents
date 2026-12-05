@@ -22,3 +22,26 @@ When an independently reviewed change merges into the staging ref after a task's
 The synthetic tests exercise a real disposable Git repository through two local merges and authorized fixture removal. Separate Python processes contend for the same branch, overlapping task budget and identical task intake. The test suite covers restarted promotion readback, known unmerged closure, stale and expired fences, separate development and integration capabilities, exact base/SHA checks, shared PR slots, and preservation of local artifacts. The review regressions reproduced hidden tracked edits, a replacement worktree with the same path and commit, and a ref appearing after the initial closure observation. The supplied governance patch contributed the read-only worktree inventory ideas.
 
 The store's PR limit covers pending reservations in this ledger. The hosting adapter owns PR creation, reads the remote open-PR inventory and enforces the limit before an external PR operation. Actual Codex and Claude allow/deny receipts, a host-wide Git fence implementation, and published #51 gate wiring remain for the integration candidate. The test fence is a fixture lock. A host fence coordinates its participating processes, and repeat inspection detects changes it can observe. External Git or filesystem writers that ignore the fence can race any observation. This module performs no Git changes and preserves histories without ancestry proof, including some squash and rebase histories. Resource types beyond Git and PR ownership belong to #50. [Resource lifecycle #50](https://github.com/MHX-Digital/mhx-agents/issues/50)
+
+### Metadata recovery before the first committed-head update
+
+A task can commit a normal descendant and then encounter a Gitfile metadata change
+before `record_checkout` records that head. The immutable ownership check still
+rejects the changed generation. A trusted host can explicitly call
+`reconcile_worktree_generation(..., observed_head=FULL_SHA)` to reconcile both
+observations atomically, without moving Git references or rewriting task files.
+
+The current reserved branch and worktree must name that exact commit, it must
+descend from both the recorded head and reserved base, and the existing physical
+identity, Gitfile target, write-time, birth-time, clean-content and host-fence
+checks still apply. A different inode, untracked/dirty content, unconfirmed
+promotion or head movement after a confirmed merge remains denied. Calling
+without `observed_head` preserves the existing strict behavior.
+
+The receipt format is unchanged: its `head_sha` retains the prior recorded head;
+the updated lease checkout contains the accepted observed head. The trusted host
+must independently retain the witness preimage binding task, old/new heads,
+physical generation, Gitfile observations, clean-content checks and reconciled
+effects to `witness.evidence_sha256`. Never fabricate an old digest or write time
+that was not retained. Recovery reconciles evidence; it does not infer who changed
+the metadata, authorize a new task, reset Git or repeat an effect.

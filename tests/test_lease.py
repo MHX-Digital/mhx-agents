@@ -442,6 +442,120 @@ def generation_witness(previous, history):
     return lease_module.WorktreeGenerationWitness(ctime - 2, ctime - 1, DIGEST)
 
 
+def advance_worktree(worktree):
+    (worktree / "README").write_text("verified revision\n", encoding="utf-8")
+    git(worktree, "commit", "-am", "verified revision")
+    return git(worktree, "rev-parse", "HEAD")
+
+
+def test_generation_reconciliation_records_fast_forward_before_checkout_update(tmp_path):
+    root = repository(tmp_path)
+    database = tmp_path / "ledger.sqlite"
+    ledger = store(database, integration_gate=lambda lease, candidate: gate_from_local_git(root, candidate))
+    lease, worktree = checkout(root, ledger, tmp_path)
+    gitfile = worktree / ".git"
+    content = gitfile.read_bytes()
+    change_gitfile_metadata(gitfile)
+    observed_head = advance_worktree(worktree)
+    with pytest.raises(LeaseError, match="ownership is immutable"):
+        ledger.record_checkout(
+            lease.fence, replace(lease.checkout, head_sha=observed_head, worktree_generation=None),
+            previous_head=lease.checkout.head_sha,
+        )
+    with pytest.raises(LeaseError, match="identity, registration or contents"):
+        ledger.reconcile_worktree_generation(lease.fence, root, observe=generation_witness)
+    assert ledger.inspect(lease.request.task_id) == lease
+
+    receipt = ledger.reconcile_worktree_generation(
+        lease.fence, root, observe=generation_witness, observed_head=observed_head,
+    )
+
+    reopened = store(database, integration_gate=lambda lease, candidate: gate_from_local_git(root, candidate))
+    task = lease.request.task_id
+    refreshed = reopened.require_active(lease.fence)
+    assert refreshed.checkout == replace(lease.checkout, head_sha=observed_head, worktree_generation=receipt.generation)
+    assert receipt.previous_generation == lease.checkout.worktree_generation
+    assert receipt.head_sha == lease.checkout.head_sha
+    assert reopened.generation_reconciliations(task) == (receipt,)
+    assert gitfile.read_bytes() == content
+    assert git(worktree, "status", "--porcelain") == ""
+    assert git(worktree, "rev-parse", "HEAD") == observed_head
+    candidate = Candidate(task, lease.request.repo, 1, lease.request.branch, "test",
+                          git(root, "rev-parse", "test"), observed_head)
+    assert reopened.prepare_promotion(lease.fence, candidate)[1]
+
+
+@pytest.mark.parametrize("condition,error", [
+    ("invalid_sha", "observed head"),
+    ("wrong_ref", "registration or contents"),
+    ("non_fast_forward", "recorded checkout head"),
+    ("missing_base_ancestry", "reserved base"),
+    ("dirty", "registration or contents"),
+    ("new_inode", "physical identity"),
+    ("new_birth", "birth time"),
+    ("unobserved", "host evidence"),
+    ("stale_fence", "stale"),
+    ("worktree_changed_while_observing", "changed during"),
+    ("already_promoted", "checkout cannot change after promotion begins"),
+])
+def test_generation_reconciliation_rejects_unverified_head_advance(tmp_path, condition, error):
+    root = repository(tmp_path)
+    ledger = store(
+        tmp_path / "ledger.sqlite",
+        integration_gate=lambda lease, candidate: gate_from_local_git(root, candidate),
+        observe_merge=lambda candidate: detect_merge(root, candidate),
+    )
+    lease, worktree = checkout(root, ledger, tmp_path)
+    task = lease.request.task_id
+    gitfile = worktree / ".git"
+    witness = generation_witness
+    if condition == "already_promoted":
+        candidate = Candidate(task, lease.request.repo, 1, lease.request.branch, "test",
+                              git(root, "rev-parse", "test"), lease.checkout.head_sha)
+        promotion, _ = ledger.prepare_promotion(lease.fence, candidate)
+        git(root, "switch", "test")
+        git(root, "merge", "--no-ff", "--no-edit", lease.request.branch)
+        ledger.confirm_promotion(lease.fence, promotion.intent_id)
+    elif condition == "missing_base_ancestry":
+        tree = git(worktree, "rev-parse", "HEAD^{tree}")
+        independent = git(worktree, "commit-tree", tree, "-m", "unrelated root")
+        git(worktree, "reset", "--hard", independent)
+        lease = ledger.record_checkout(lease.fence, replace(lease.checkout, head_sha=independent),
+                                       previous_head=lease.checkout.head_sha)
+    elif condition == "non_fast_forward":
+        git(worktree, "reset", "--hard", lease.request.base_sha)
+
+    observed_head = advance_worktree(worktree)
+    change_gitfile_metadata(gitfile)
+    fence = lease.fence
+    if condition == "invalid_sha":
+        observed_head = lease.request.branch
+    elif condition == "wrong_ref":
+        git(worktree, "commit", "--allow-empty", "-m", "different checkout head")
+    elif condition == "dirty":
+        (worktree / "README").write_text("pending edit\n", encoding="utf-8")
+    elif condition == "new_inode":
+        replacement = worktree / "replacement"
+        replacement.write_bytes(gitfile.read_bytes())
+        replacement.replace(gitfile)
+    elif condition == "new_birth":
+        def witness(previous, history):
+            return replace(generation_witness(previous, history), gitfile_birth_ns=gitfile.stat().st_ctime_ns)
+    elif condition == "unobserved":
+        witness = lambda previous, history: None
+    elif condition == "stale_fence":
+        lease = ledger.renew(fence, ttl=60)
+    elif condition == "worktree_changed_while_observing":
+        def witness(previous, history):
+            git(worktree, "commit", "--allow-empty", "-m", "head changed during observation")
+            return generation_witness(previous, history)
+
+    with pytest.raises(LeaseError, match=error):
+        ledger.reconcile_worktree_generation(fence, root, observe=witness, observed_head=observed_head)
+    assert ledger.inspect(task) == lease
+    assert ledger.generation_reconciliations(task) == ()
+
+
 def test_generation_reconciliation_keeps_confirmed_promotion_and_audit(tmp_path):
     root = repository(tmp_path)
     db_path = tmp_path / "ledger.sqlite"
