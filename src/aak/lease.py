@@ -614,18 +614,32 @@ class LeaseStore:
     def reconcile_worktree_generation(
         self, fence: Fence, repo_path: Path, *,
         observe: Callable[[Lease, tuple[Promotion, ...]], WorktreeGenerationWitness | None],
+        observed_head: str | None = None,
     ) -> WorktreeGenerationReconciliation:
-        """Recover a metadata change under the existing host resource fence."""
+        """Recover Gitfile metadata under the existing host resource fence.
+
+        A caller may explicitly name the current committed head of the reserved
+        worktree to reconcile its fast-forward atomically. The trusted host
+        observer must retain evidence binding both heads to the task, file
+        identity and reconciled effects. The receipt retains the prior head,
+        and the updated checkout records the observed head.
+        """
         lease = self._bound(fence)
         checkout = lease.checkout
         if checkout is None or not checkout.branch_created or not checkout.worktree_created:
             raise LeaseError("generation recovery requires a recorded, task-owned checkout")
+        if observed_head is not None and not _sha(observed_head):
+            raise LeaseError("invalid observed head for generation recovery")
+        head = checkout.head_sha if observed_head is None else observed_head
+        advancing = head != checkout.head_sha
         previous = checkout.worktree_generation
         if previous is None or self.closure_fence is None:
             raise LeaseError("recorded generation and trusted Git host fence required before recovery")
         history = self.promotions(fence.task_id)
         if any(entry.observed is None for entry in history):
             raise LeaseError("promotion outcome requires reconciliation before generation recovery")
+        if advancing and any(entry.observed.outcome == "merged" for entry in history):
+            raise LeaseError("checkout cannot change after promotion begins")
         root = Path(_path(os.fspath(repo_path)))
         delivered = self._delivered(history)
         with self.closure_fence(lease, root):
@@ -637,12 +651,14 @@ class LeaseStore:
                 raise LeaseError("no newer Gitfile metadata generation to reconcile")
             if mtime > previous[-1]:
                 raise LeaseError("Gitfile write time is newer than the recorded generation")
-            updated = replace(checkout, worktree_generation=generation)
+            updated = replace(checkout, head_sha=head, worktree_generation=generation)
             refreshed = replace(lease, checkout=updated)
             report = inspect_cleanup(refreshed, root, delivered)
             if (report.branch_state not in {"preserve_unmerged", "preserve_checked_out"}
                     or report.worktree_state not in {"preserve_unmerged", "eligible"}):
                 raise LeaseError("worktree identity, registration or contents are no longer consistent")
+            if advancing:
+                _require_generation_ancestry(root, lease, head)
             witness = observe(lease, history)
             if not isinstance(witness, WorktreeGenerationWitness):
                 raise LeaseError("trusted host evidence of file identity and reconciled effects is required")
@@ -653,6 +669,8 @@ class LeaseStore:
                     raise LeaseError("lease or promotion history changed during generation recovery")
                 if inspect_cleanup(refreshed, root, delivered) != report or _linked_gitfile(lease) != observation:
                     raise LeaseError("Git resources changed during generation recovery")
+                if advancing:
+                    _require_generation_ancestry(root, lease, head)
                 self._bound(fence)
                 receipt = WorktreeGenerationReconciliation(
                     fence.task_id, fence.version, previous, generation, checkout.head_sha, gitfile_sha,
@@ -744,6 +762,15 @@ def _git_output(root: Path, *args: str) -> bytes:
     if result.returncode:
         raise LeaseError("Git inspection failed")
     return result.stdout
+
+
+def _require_generation_ancestry(root: Path, lease: Lease, head: str) -> None:
+    previous = lease.checkout.head_sha
+    if _git(root, "merge-base", "--is-ancestor", previous, head).returncode != 0:
+        raise LeaseError("observed head is not a verified fast-forward of the recorded checkout head")
+    base = lease.request.base_sha
+    if base != previous and _git(root, "merge-base", "--is-ancestor", base, head).returncode != 0:
+        raise LeaseError("observed head does not descend from the reserved base")
 
 
 def _worktrees(root: Path) -> list[dict[bytes, bytes]]:
