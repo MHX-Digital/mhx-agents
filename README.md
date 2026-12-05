@@ -12,6 +12,10 @@ The Python distribution is **`agent-architecture-kit`**. Its import namespace an
 command remain **`aak`**.
 
 Read the [security policy](SECURITY.md) and [privacy notice](PRIVACY.md).
+Remote operators should also read the [shared admission state guide](docs/REMOTE_SECURITY.md)
+and the [effective branch governance](docs/GOVERNANCE_PROPOSAL.md). Shared state
+is opt-in; source integration does not provision a remote service or qualify a
+production deployment.
 
 ## Releases and wheel installation
 

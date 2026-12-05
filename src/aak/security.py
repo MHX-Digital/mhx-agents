@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from .shared_security import SharedSecurityState, SharedStateError
+
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
 CORRELATION_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 TENANT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -84,6 +86,7 @@ class SecurityBoundary:
         self, keys: dict[str, bytes], *, revoked: set[str] | None = None,
         audit_path: Path | None = None, clock: Callable[[], float] = time.time,
         rate_limit: int = 120, response_limit: int = 1_000_000,
+        shared_state: SharedSecurityState | None = None, bound_subject: str | None = None,
     ):
         self._keys = dict(keys)
         self._revoked = set(revoked or set())
@@ -91,6 +94,8 @@ class SecurityBoundary:
         self._clock = clock
         self._rate_limit = rate_limit
         self._response_limit = response_limit
+        self._shared_state = shared_state
+        self._bound_subject = bound_subject
         self._rates: dict[tuple[str, int], int] = {}
         self.events: list[dict] = []
 
@@ -106,6 +111,15 @@ class SecurityBoundary:
                 keys = {}
         revoked = {jti for jti in os.environ.get("AAK_MCP_REVOKED_JTIS", "").split(",") if jti}
         audit = os.environ.get("AAK_MCP_AUDIT_PATH")
+        shared = os.environ.get("AAK_MCP_SHARED_STATE")
+        if shared is not None:
+            state_path = Path(shared)
+            subject = os.environ.get("AAK_MCP_BOUND_SUBJECT")
+            state_id = os.environ.get("AAK_MCP_SHARED_STATE_ID", "")
+            if audit or not re.fullmatch(r"[0-9a-f]{32}", state_id) or state_path.is_relative_to(repo_root.resolve()):
+                subject = None
+            state = SharedSecurityState(state_path, expected_state_id=state_id)
+            return cls(keys, revoked=revoked, shared_state=state, bound_subject=subject)
         audit_path = Path(audit).resolve() if audit else None
         return cls(keys, revoked=revoked, audit_path=audit_path)
 
@@ -125,7 +139,7 @@ class SecurityBoundary:
         finally:
             os.close(fd)
 
-    def _decode(self, token: str | None) -> Claims:
+    def _decode(self, token: str | None, *, now: int | None = None) -> Claims:
         if token is None or token == "":
             raise SecurityError("AUTHENTICATION_REQUIRED", "valid authentication is required")
         if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
@@ -139,6 +153,11 @@ class SecurityBoundary:
             raise SecurityError("AUTHENTICATION_INVALID", "authentication is invalid")
         try:
             raw = json.loads(_unb64(encoded))
+            if self._shared_state is not None and any(
+                not isinstance(raw[key], str) or not 1 <= len(raw[key]) <= 256
+                for key in ("sub", "project", "jti")
+            ):
+                raise ValueError("invalid shared identity fields")
             claims = Claims(
                 subject=str(raw["sub"]), project=str(raw["project"]), tenant=str(raw["tenant"]),
                 role=str(raw["role"]), tools=frozenset(str(v) for v in raw["tools"]),
@@ -146,7 +165,7 @@ class SecurityBoundary:
             )
         except (ValueError, TypeError, KeyError, json.JSONDecodeError):
             raise SecurityError("AUTHENTICATION_INVALID", "authentication is invalid")
-        if claims.expires_at <= int(self._clock()):
+        if claims.expires_at <= (int(self._clock()) if now is None else now):
             raise SecurityError("AUTHENTICATION_EXPIRED", "authentication has expired")
         if claims.jti in self._revoked:
             raise SecurityError("AUTHENTICATION_REVOKED", "authentication has been revoked")
@@ -154,17 +173,71 @@ class SecurityBoundary:
             raise SecurityError("AUTHENTICATION_INVALID", "authentication is invalid")
         return claims
 
+    @staticmethod
+    def _check_scope(claims: Claims, tool: str, project: str, tenant: str | None) -> None:
+        if not isinstance(tenant, str) or not TENANT_RE.fullmatch(tenant):
+            raise SecurityError("AUTHORIZATION_DENIED", "access is denied")
+        if claims.project != project or claims.tenant != tenant or tool not in claims.tools:
+            raise SecurityError("AUTHORIZATION_DENIED", "access is denied")
+
+    def _authorize_shared(
+        self, state: SharedSecurityState, token: str | None, tool: str, project: str, tenant: str | None,
+    ) -> tuple[Claims | None, str, dict | None]:
+        correlation = self._correlation(None)
+        shared_unavailable = SecurityError(
+            "SECURITY_STATE_UNAVAILABLE", "shared security state is unavailable", retryable=True,
+        )
+        if not self._bound_subject or self._audit_path is not None:
+            return None, correlation, shared_unavailable.response(correlation)
+
+        now = int(self._clock())
+        claims = None
+        rejection = None
+        try:
+            decoded = self._decode(token, now=now)
+            if decoded.subject != self._bound_subject:
+                raise SecurityError("AUTHORIZATION_DENIED", "access is denied")
+            self._check_scope(decoded, tool, project, tenant)
+            claims = decoded
+        except SecurityError as exc:
+            rejection = exc
+
+        try:
+            code = state.record(
+                now=now, request_id=correlation, tool=tool,
+                denial=rejection.code if rejection is not None else None,
+                principal=(claims.subject, claims.project, claims.tenant) if claims is not None else None,
+                jti=claims.jti if claims is not None else None,
+                clock=self._clock, expires_at=claims.expires_at if claims is not None else None,
+            )
+        except SharedStateError:
+            return None, correlation, shared_unavailable.response(correlation)
+
+        if rejection is not None:
+            return None, correlation, rejection.response(correlation)
+        if code == "RATE_LIMITED":
+            error = SecurityError(code, "request rate exceeded", retryable=True)
+            return None, correlation, error.response(correlation)
+        if code == "AUTHENTICATION_REVOKED":
+            error = SecurityError(code, "authentication has been revoked")
+            return None, correlation, error.response(correlation)
+        if code == "AUTHENTICATION_EXPIRED":
+            error = SecurityError(code, "authentication has expired")
+            return None, correlation, error.response(correlation)
+        if code is not None:
+            return None, correlation, shared_unavailable.response(correlation)
+        return claims, correlation, None
+
     def authorize(
         self, *, token: str | None, tool: str, project: str, tenant: str | None,
         correlation_id: str | None,
     ) -> tuple[Claims | None, str, dict | None]:
+        if self._shared_state is not None:
+            return self._authorize_shared(self._shared_state, token, tool, project, tenant)
         correlation = self._correlation(correlation_id)
         try:
             claims = self._decode(token)
-            if not isinstance(tenant, str) or not TENANT_RE.fullmatch(tenant):
-                raise SecurityError("AUTHORIZATION_DENIED", "access is denied")
-            if claims.project != project or claims.tenant != tenant or tool not in claims.tools:
-                raise SecurityError("AUTHORIZATION_DENIED", "access is denied")
+            self._check_scope(claims, tool, project, tenant)
             window = int(self._clock()) // 60
             key = (claims.jti, window)
             self._rates[key] = self._rates.get(key, 0) + 1
