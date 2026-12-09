@@ -49,7 +49,12 @@ def check(wheelhouse):
         run([sys.executable, "-m", "build", "--sdist", "--wheel", "--no-isolation", "--outdir", dist], source, env)
         artifacts = [next(dist.glob("*.whl")), next(dist.glob("*.tar.gz"))]
         schemas = {p.name for p in (root / "schemas").glob("*.json")}
-        assert len(schemas) == 8  # retain all seven original schemas
+        assert {
+            "project.schema.json", "agent-evidence.schema.json", "task-decision.schema.json",
+            "architecture-map.schema.json", "override.schema.json", "orchestrate-plan.schema.json",
+            "codex-review.schema.json", "workflow-contract.schema.json",
+            "capability-manifest.schema.json", "capability-policy.schema.json",
+        } <= schemas
         for index, artifact in enumerate(artifacts):
             if artifact.suffix == ".whl":
                 with zipfile.ZipFile(artifact) as z:
@@ -84,14 +89,14 @@ def check(wheelhouse):
             doc = json.loads((demo / "docs/architecture/ARCHITECTURE_MAP.json").read_text())
             assert doc["components"][0]["exports"] == ["greet"]
             probe = ('import json, aak; from aak.schema_resources import SCHEMA_NAMES, load_schema; '
-                     'from aak.lease import LeaseStore; '
+                     'from aak.capability import CapabilityDispatcher; from aak.lease import LeaseStore; '
                      'from aak.qa_resources import reconcile; '
                      'from aak.release_manifest import build_manifest; '
                      'from aak.paths import KIT_ROOT; '
                      'assert all(load_schema(n)["type"]=="object" for n in SCHEMA_NAMES); '
-                     'print(json.dumps({"schemas":len(SCHEMA_NAMES),"package_root":KIT_ROOT.name}))')
+                     'print(json.dumps({"schemas":sorted(SCHEMA_NAMES),"package_root":KIT_ROOT.name}))')
             identity = json.loads(run([python, "-I", "-c", probe], work, env))
-            assert identity == {"schemas": 8, "package_root": "aak"}
+            assert identity == {"schemas": sorted(schemas), "package_root": "aak"}
             bad = demo / ".agent-architecture/project.yaml"
             bad.write_text(bad.read_text() + "unknownFixtureField: true\n")
             rejected = subprocess.run([str(python), "-I", "-m", "aak", "verify", "--repo-root", str(demo)],
@@ -105,7 +110,7 @@ def check(wheelhouse):
             assert mcp_receipt["provider_calls"] == mcp_receipt["public_ports"] == 0
             assert mcp_receipt["temporary_resources_removed"] is True
             result["artifacts"].append({"name": artifact.name, "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
-                                        "schemas": 8, "version": version, "scan_and_verify": "pass",
+                                        "schemas": len(schemas), "version": version, "scan_and_verify": "pass",
                                         "invalid_manifest": "denied", "isolated_import": True,
                                         "installed_mcp_stdio": {"tools": 7, "denials": 8, "passed": True},
                                         "clean_venv": True, "cwd_outside_checkout": True})

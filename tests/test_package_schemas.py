@@ -9,7 +9,7 @@ from aak.schema_resources import SCHEMA_NAMES, load_schema, schema_file
 
 
 def test_all_packaged_schemas_match_canonical_source():
-    assert len(SCHEMA_NAMES) == 8  # seven compatible schemas plus workflow evidence
+    assert SCHEMA_NAMES == {path.name for path in (KIT_ROOT / "schemas").glob("*.schema.json")}
     for name in SCHEMA_NAMES:
         value = load_schema(name)
         validator_for(value).check_schema(value)
