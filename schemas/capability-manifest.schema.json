@@ -37,7 +37,8 @@
         "repository": {
           "type": "string",
           "maxLength": 512,
-          "pattern": "^https://[^/@?#\\s]+/[^?#\\s]+$(?![\\s\\S])"
+          "pattern": "^https://(?:[A-Za-z0-9.-]+|\\[[0-9A-Fa-f:.]+\\])(?::[0-9]{1,5})?/(?:[-A-Za-z0-9._~!$&'()*+,;=:@/]|%[0-9A-Fa-f]{2})+$(?![\\s\\S])",
+          "format": "https-repository"
         },
         "commit": {
           "type": "string",
@@ -56,7 +57,9 @@
     "reviewRef": {
       "type": "string",
       "maxLength": 512,
-      "pattern": "\\S"
+      "pattern": "\\S",
+      "not": {"pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"},
+      "format": "review-reference"
     },
     "environments": {
       "type": "array",

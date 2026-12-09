@@ -97,6 +97,43 @@ def test_dispatch_binds_digest_to_verified_bytes_and_supplies_arguments(manifest
     assert calls == [(ARTIFACT, payload)]
 
 
+@pytest.mark.parametrize(("field", "value"), [
+    ("repository", "https://not^a-host.example/repo"),
+    ("repository", "https://bad..example/repo"),
+    ("repository", "https://-bad.example/repo"),
+    ("repository", "https://git.example.invalid:65536/repo"),
+    ("repository", "https://123.45.6.999/repo"),
+    ("repository", "https://git.example.invalid/%XY"),
+    ("reviewRef", "\x00"),
+    ("reviewRef", "\u200b"),
+    ("reviewRef", "a\nsecond line"),
+])
+def test_bad_provenance_cannot_be_hashed_or_dispatched(manifest, policy, field, value):
+    dispatcher, calls = runtime(manifest, lambda: encode(policy))
+    if field == "repository":
+        manifest["source"][field] = value
+    else:
+        manifest[field] = value
+    raw = encode(manifest)
+    with pytest.raises(CapabilityDenied, match="^MANIFEST_INVALID$"):
+        manifest_digest(raw)
+    denied(dispatcher, calls, raw, "MANIFEST_INVALID")
+
+
+@pytest.mark.parametrize("repository", [
+    "https://git.example.invalid:8443/team/project.git",
+    "https://[2001:db8::1]/team/project.git",
+])
+def test_valid_https_sources_and_printable_review_references(manifest, policy, repository):
+    manifest["source"]["repository"] = repository
+    manifest["reviewRef"] = "Revisão sintética"
+    raw = encode(manifest)
+    policy["records"][0]["manifestDigest"] = manifest_digest(raw)
+    dispatcher, calls = runtime(manifest, lambda: encode(policy))
+    assert dispatcher.dispatch(raw, OPERATION, {}) == "fixture response"
+    assert calls == [(ARTIFACT, {})]
+
+
 @pytest.mark.parametrize(("status", "code"), [
     ("revoked", "CAPABILITY_REVOKED"), ("suspended", "CAPABILITY_SUSPENDED"),
 ])

@@ -2,9 +2,14 @@
 
 The trusted host supplies the policy reader, authenticated task scope and
 adapter registrations. Tool arguments and project manifests supply none of
-those. Enforce that boundary in the native client or supervising process.
-A policy update applies to later authorization checks without a restart.
-Work already authorized at dispatch may still be in flight.
+those. The native client or supervising process must route every managed
+invocation through the dispatcher and prevent direct adapter access.
+
+The policy reader must fetch the latest operator decisions for each call and
+raise if it cannot establish freshness. Do not serve cached approvals when the
+authoritative reader fails. Revocation takes effect on subsequent policy reads.
+The dispatcher does not cancel in-flight adapter work. The supervisor owns
+cancellation and reconciliation when an already authorized operation is running.
 """
 from __future__ import annotations
 
@@ -12,11 +17,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import stat
 from typing import Callable, Mapping
+from urllib.parse import urlsplit
 
 from jsonschema import Draft7Validator, FormatChecker
 
@@ -28,6 +36,7 @@ POLICY_LIMIT = 256 * 1024
 _MANIFEST_SCHEMA = "capability-manifest.schema.json"
 _POLICY_SCHEMA = "capability-policy.schema.json"
 _FORMATS = FormatChecker(formats=[])
+_DNS_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
 def _expiry(value: str) -> datetime:
@@ -41,6 +50,32 @@ def _valid_expiry(value: object) -> bool:
     if isinstance(value, str):
         _expiry(value)
     return True
+
+
+@_FORMATS.checks("https-repository", raises=ValueError)
+def _valid_repository(value: object) -> bool:
+    if not isinstance(value, str):
+        return True
+    # The schema pattern restricts the URL alphabet and component structure.
+    # Resolve naming and port syntax without looking up or contacting a host.
+    parsed = urlsplit(value)
+    host = parsed.hostname
+    if not host or parsed.port == 0:
+        return False
+    if ":" in host:
+        ipaddress.IPv6Address(host)
+        return True
+    name = host.removesuffix(".")
+    labels = name.split(".")
+    if labels[-1].isdigit():
+        ipaddress.IPv4Address(name)
+        return True
+    return len(name) <= 253 and all(_DNS_LABEL.fullmatch(label) for label in labels)
+
+
+@_FORMATS.checks("review-reference")
+def _valid_review_reference(value: object) -> bool:
+    return not isinstance(value, str) or (bool(value.strip()) and value.isprintable())
 
 
 class CapabilityDenied(ValueError):
