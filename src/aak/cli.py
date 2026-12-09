@@ -100,6 +100,43 @@ def cmd_guard_posttool(args) -> int:
     return 0
 
 
+def cmd_guard_capability_check(args) -> int:
+    import os
+    import stat
+
+    from .capability import (
+        MANIFEST_LIMIT, CapabilityDenied, CapabilityScope, PrivateFilePolicy, check_capability,
+    )
+
+    def read_file(path: Path, limit: int) -> bytes:
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise OSError("diagnostic input must be a regular file")
+            return stream.read(limit + 1)
+
+    report = {"allowed": False, "diagnosticOnly": True}
+    try:
+        manifest = read_file(args.manifest, MANIFEST_LIMIT)
+        diagnostic_artifact_limit = 32 * 1024 * 1024
+        artifact = read_file(args.artifact, diagnostic_artifact_limit)
+        if len(artifact) > diagnostic_artifact_limit:
+            raise CapabilityDenied("DIAGNOSTIC_ARTIFACT_TOO_LARGE")
+        check_capability(
+            manifest, artifact, args.operation, frozenset(args.permission),
+            scope=CapabilityScope(args.task_id, args.environment, args.client),
+            read_policy=PrivateFilePolicy(args.operator_policy, tuple(args.writable_root)),
+        )
+    except CapabilityDenied as error:
+        report["code"] = error.code
+    except (OSError, ValueError):
+        report["code"] = "DIAGNOSTIC_INPUT_UNAVAILABLE"
+    else:
+        report.update(allowed=True, code="CAPABILITY_ALLOWED")
+    print(json.dumps(report, sort_keys=True))
+    return 0 if report["allowed"] else 2
+
+
 def cmd_guard_precommit(args) -> int:
     from . import guard as guard_mod
     try:
@@ -467,6 +504,22 @@ def build_parser() -> argparse.ArgumentParser:
     precommit.add_argument("--client", choices=["codex", "claude"], default="codex")
     _policy_flags(precommit)
     precommit.set_defaults(func=cmd_guard_precommit)
+    capability = guard_sub.add_parser(
+        "capability-check", help="diagnose managed capability policy without invoking an adapter",
+    )
+    capability.add_argument("--manifest", required=True, type=Path)
+    capability.add_argument("--artifact", required=True, type=Path)
+    capability.add_argument("--operator-policy", required=True, type=Path,
+                            help="POSIX policy file in an operator-owned private directory")
+    capability.add_argument("--writable-root", required=True, action="append", type=Path,
+                            help="agent-writable root excluded from policy placement (repeatable)")
+    capability.add_argument("--task-id", required=True)
+    capability.add_argument("--environment", required=True)
+    capability.add_argument("--client", required=True)
+    capability.add_argument("--operation", required=True)
+    capability.add_argument("--permission", action="append", default=[],
+                            help="permission required by the diagnostic adapter (repeatable)")
+    capability.set_defaults(func=cmd_guard_capability_check)
 
     override = sub.add_parser("override", help="protected override commands (run outside any agent session)")
     override_sub = override.add_subparsers(dest="override_command", required=True)
